@@ -595,13 +595,8 @@ fn pill(f: &mut Flow, st: &State) {
                 let total_w = f.x;
                 if let Some(ui) = &mut f.ui {
                     let progress = (t.now() / t.duration).clamp(0.0, 1.0) as f32;
-                    let capsule = rect(0.0, 0.0, total_w, f.h);
-                    let (inset, angle, width) = (1.75, 0.62, 2.0);
                     let col = music_color(st);
-                    ui.p.capsule_bottom(capsule, inset, angle, width, 1.0, c.track.alpha(if c.dark { 0.24 } else { 0.20 }));
-                    if progress > 0.0 {
-                        ui.p.capsule_bottom(capsule, inset, angle, width, progress, col.alpha(0.92));
-                    }
+                    ui.p.capsule_bottom_bar(rect(0.0, 0.0, total_w, f.h), 0.75, 2.5, progress, col.alpha(0.92), c.track.alpha(if c.dark { 0.24 } else { 0.20 }));
                 }
             }
         }
