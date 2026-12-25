@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Beat, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -489,6 +489,7 @@ impl App {
                 audio::stop_listening();
                 for s in &self.screens {
                     s.levels(&[0.0; 5], Duration::from_millis(250));
+                    s.beat_off(Duration::from_millis(250));
                 }
             }
         }
@@ -833,10 +834,32 @@ impl App {
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
-            Msg::Levels(v) => {
+            Msg::Levels(frame) => {
+                let (v, b) = (frame.levels, frame.beat);
                 st.levels = v;
-                for s in self.screens.iter().filter(|s| s.has_wave()) {
-                    s.levels(&v, Duration::from_millis(60));
+                let mode = self.st.cfg.look.music_beat;
+                let time = Duration::from_millis(35);
+                if mode == Beat::Off || self.motion.reduced {
+                    for s in self.screens.iter().filter(|s| s.has_wave()) {
+                        s.levels(&v, time);
+                        s.beat_off(Duration::from_millis(180));
+                    }
+                } else {
+                    let shown = if mode == Beat::Dynamic { std::array::from_fn(|i| (v[i] + b.pulse * [0.16, 0.12, 0.08, 0.05, 0.03][i]).clamp(0.0, 1.0)) } else { v };
+                    let col = crate::views::bar::music_color(&self.st);
+                    let (aura, rim, kick) = match mode {
+                        Beat::Subtle => ((b.glow * 0.28 + b.pulse * 0.45).clamp(0.0, 0.80), (b.glow * 0.10 + b.pulse * 0.55).clamp(0.0, 0.70), 0.0),
+                        Beat::Dynamic => (
+                            (b.glow * 0.35 + b.pulse * 0.65).clamp(0.0, 1.0),
+                            (b.glow * 0.14 + b.pulse * 0.86).clamp(0.0, 1.0),
+                            if self.st.cfg.look.style == MotionStyle::Calm { 0.0 } else { b.punch },
+                        ),
+                        Beat::Off => (0.0, 0.0, 0.0),
+                    };
+                    for s in self.screens.iter().filter(|s| s.has_wave()) {
+                        s.levels(&shown, time);
+                        s.beat(col, self.st.pal.dark, aura, rim, kick, time);
+                    }
                 }
             }
             Msg::Sound(s) => {
@@ -1824,6 +1847,11 @@ impl App {
             self.look();
             if was.look.glass != now.look.glass {
                 self.wallpaper();
+            }
+            if was.look.music_beat != now.look.music_beat && now.look.music_beat == Beat::Off {
+                for s in &self.screens {
+                    s.beat_off(Duration::from_millis(180));
+                }
             }
             self.after(Tick::Restyle, 25);
         }

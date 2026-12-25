@@ -105,6 +105,16 @@ pub struct Shape {
     pub radius: f32,
 }
 
+struct BeatLayer {
+    /// Soft album-coloured glow inside the clipped glass, behind text and cover.
+    aura: SpriteVisual,
+    /// Album-coloured highlight over the 1px rim.
+    rim: ShapeVisual,
+    color: Cell<Color>,
+    dark: Cell<bool>,
+    active: Cell<bool>,
+}
+
 pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
@@ -125,6 +135,7 @@ pub struct Glass {
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    beat: RefCell<Option<BeatLayer>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -200,6 +211,7 @@ impl Glass {
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            beat: RefCell::new(None),
         })
     }
 
@@ -282,7 +294,91 @@ impl Glass {
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
         let s = Vector2 { X: w, Y: h };
         self.rim.SetSize(s)?;
+        if let Some(b) = &*self.beat.borrow() {
+            b.rim.SetSize(s)?;
+        }
         self.content.Parent()?.cast::<Visual>()?.SetSize(s)
+    }
+
+    /// Pulse the glass softly with the music without repainting its content.
+    pub fn beat(&self, col: Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration) -> Result<()> {
+        if !self.visible() || self.leaving() {
+            return Ok(());
+        }
+        let c = &self.gfx.compositor;
+        if self.beat.borrow().is_none() {
+            let aura_v = c.CreateSpriteVisual()?;
+            aura_v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            aura_v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            aura_v.SetOpacity(0.0)?;
+            self.tint.Parent()?.Children()?.InsertAbove(&aura_v, &self.tint)?;
+
+            let rim_v = c.CreateShapeVisual()?;
+            rim_v.SetSize(self.rim.Size()?)?;
+            rim_v.SetOpacity(0.0)?;
+            let line = c.CreateRoundedRectangleGeometry()?;
+            line.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
+            line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+            let shape = c.CreateSpriteShapeWithGeometry(&line)?;
+            shape.SetStrokeThickness(1.25)?;
+            rim_v.Shapes()?.Append(&shape)?;
+            self.root.Children()?.InsertAbove(&rim_v, &self.rim)?;
+
+            self.beat.replace(Some(BeatLayer { aura: aura_v, rim: rim_v, color: Cell::new(Color::BLACK.alpha(0.0)), dark: Cell::new(!dark), active: Cell::new(false) }));
+        }
+        if let Some(b) = &*self.beat.borrow() {
+            if b.color.get() != col || b.dark.get() != dark {
+                let aura_brush = c.CreateLinearGradientBrush()?;
+                aura_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+                aura_brush.SetEndPoint(Vector2 { X: 1.0, Y: 0.0 })?;
+                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(col.alpha(if dark { 0.34 } else { 0.24 })))?)?;
+                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.48, ui_color(col.alpha(if dark { 0.11 } else { 0.08 })))?)?;
+                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(col.alpha(if dark { 0.28 } else { 0.20 })))?)?;
+                b.aura.SetBrush(&aura_brush)?;
+
+                let rim_brush = c.CreateLinearGradientBrush()?;
+                rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+                rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+                rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(col.alpha(if dark { 0.85 } else { 0.72 })))?)?;
+                rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(col.alpha(if dark { 0.30 } else { 0.25 })))?)?;
+                b.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim_brush)?;
+
+                b.color.set(col);
+                b.dark.set(dark);
+            }
+            let linear = c.CreateLinearEasingFunction()?;
+            let dur = span(time.max(Duration::from_millis(1)));
+            for (v, target) in [(b.aura.cast::<Visual>()?, aura), (b.rim.cast::<Visual>()?, rim)] {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrameWithEasingFunction(1.0, target.clamp(0.0, 1.0), &linear)?;
+                a.SetDuration(dur)?;
+                v.StartAnimation(h!("Opacity"), &a)?;
+            }
+            b.active.set(true);
+        }
+        if kick > 0.0 && !self.pressed.get() {
+            let r = self.target().rect;
+            self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
+            let peak = 1.0 + 0.022 * kick.clamp(0.0, 1.0);
+            let e = ease(c)?;
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(0.14, peak, &e)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &e)?;
+            a.SetDuration(span(Duration::from_millis(180)))?;
+            SIDES.iter().try_for_each(|n| self.root.StartAnimation(n, &a))?;
+        }
+        Ok(())
+    }
+
+    pub fn beat_off(&self, time: Duration) -> Result<()> {
+        if let Some(b) = &*self.beat.borrow() {
+            if b.active.replace(false) {
+                fade(&b.aura, None, 0.0, time, Duration::ZERO)?;
+                fade(&b.rim, None, 0.0, time, Duration::ZERO)?;
+            }
+        }
+        Ok(())
     }
 
     /// Tie content of size `w`×`h` to the resting point: while the glass grows from its bottom

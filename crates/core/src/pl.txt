@@ -482,3 +482,7 @@ You decide that in the settings, under Privacy = Włączysz to w ustawieniach, w
 Needs “Remember what I copy”, under Privacy = Wymaga „Zapamiętuj, co kopiuję” w Prywatności
 Screenshots = Zrzuty ekranu
 They wait in the pill for a moment, to be dragged where you need them = Czekają chwilę w pigułce, by przeciągnąć je, gdzie trzeba
+Music beat = Rytm muzyki
+Pulses the pill gently with the rhythm of the music = Pigułka delikatnie pulsuje w rytm muzyki
+Subtle = Subtelny
+Dynamic = Dynamiczny

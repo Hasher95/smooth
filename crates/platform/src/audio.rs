@@ -259,9 +259,15 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
 pub const BANDS: usize = 5;
 static LISTENING: AtomicU32 = AtomicU32::new(0);
 
-/// Listen to what is being played and report how loud each band is, about 30 times a second.
-/// Only the loudness leaves this function; the sound itself is thrown away.
-pub fn listen(post: Post<[f32; BANDS]>) {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioFrame {
+    pub levels: [f32; BANDS],
+    pub beat: smooth_core::beat::BeatFrame,
+}
+
+/// Listen to what is being played and report band levels and beat timing, about 50 times a second.
+/// Only loudness and beat metadata leave this function; the sound itself is thrown away.
+pub fn listen(post: Post<AudioFrame>) {
     let me = LISTENING.fetch_add(1, Relaxed) + 1;
     crate::util::thread("levels", move || {
         while LISTENING.load(Relaxed) == me {
@@ -275,8 +281,8 @@ pub fn stop_listening() {
     LISTENING.fetch_add(1, Relaxed);
 }
 
-const N: usize = 1024;
-fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
+const N: usize = 2048;
+fn capture(me: u32, post: &Post<AudioFrame>) -> Result<()> {
     unsafe {
         let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
         let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
@@ -291,13 +297,20 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
         }
         let cap: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
+        let hop = (N / 2).min((rate * 0.020).round() as usize).max(256);
+        let hop_dt = hop as f32 / rate;
         let mut ring = vec![0f32; N];
         let mut at = 0;
+        let mut fresh = 0usize;
+        let mut tracker = smooth_core::beat::BeatTracker::new();
         let mut out = [0f32; BANDS];
-        let mut quiet = 0;
+        let mut quiet = 0u32;
+        let mut last_tick = std::time::Instant::now();
         while LISTENING.load(Relaxed) == me {
-            std::thread::sleep(Duration::from_millis(33));
+            std::thread::sleep(Duration::from_millis(20));
             let mut any = false;
+            let mut beat = smooth_core::beat::BeatFrame::default();
+            let mut latest_bands: Option<[f32; BANDS]> = None;
             while cap.GetNextPacketSize()? > 0 {
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
@@ -306,70 +319,54 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
                     let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
                     ring[at] = s;
                     at = (at + 1) % N;
+                    fresh += 1;
+                    if fresh >= hop {
+                        fresh = 0;
+                        let mag = smooth_core::beat::magnitudes(&ring, at);
+                        let b = tracker.step_spectrum(&mag, rate, hop_dt);
+                        beat.hit = beat.hit.max(b.hit);
+                        beat.punch = beat.punch.max(b.punch);
+                        beat.pulse = b.pulse;
+                        beat.glow = b.glow;
+                        latest_bands = Some(bands_from_mag(&mag, rate));
+                    }
                 }
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
             }
-            let now = if any { bands(&ring, at, rate) } else { [0.0; BANDS] };
-            for (o, n) in out.iter_mut().zip(now) {
-                // Up at once, down gently.
-                *o = if n > *o { *o + (n - *o) * 0.65 } else { *o * 0.80 + n * 0.20 };
+            let dt = last_tick.elapsed().as_secs_f32();
+            last_tick = std::time::Instant::now();
+            if latest_bands.is_none() && !any {
+                beat = tracker.step_spectrum(&[], rate, dt);
+                latest_bands = Some([0.0; BANDS]);
             }
-            quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
-            if quiet < 4 {
-                post(out);
+            if let Some(now) = latest_bands {
+                for (o, n) in out.iter_mut().zip(now) {
+                    // Up swiftly, down smoothly at 50 Hz.
+                    *o = if n > *o { *o + (n - *o) * 0.55 } else { *o * 0.86 + n * 0.14 };
+                }
+                quiet = if out.iter().all(|v| *v < 0.01) && beat.pulse < 0.01 && beat.glow < 0.01 { quiet + 1 } else { 0 };
+                if quiet < 6 {
+                    post(AudioFrame { levels: out, beat });
+                }
             }
         }
         c.Stop()
     }
 }
 
-/// Loudness of five bands, 0–1, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
+/// Loudness of five bands, 0–1, from an FFT magnitude spectrum.
+fn bands_from_mag(mag: &[f32], rate: f32) -> [f32; BANDS] {
+    let n = (mag.len() * 2) as f32;
     const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
     std::array::from_fn(|b| {
-        let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
+        let i = |hz: f32| ((hz * n / rate) as usize).clamp(1, mag.len() - 1);
         let (lo, hi) = (i(EDGES[b]), i(EDGES[b + 1]).max(i(EDGES[b]) + 1));
-        let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
+        let peak = (lo..hi).map(|k| mag[k]).fold(0.0, f32::max);
         // Music gets quieter towards the treble; lift it so that all bars dance.
         let db = 20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10();
         ((db + 52.0) / 46.0).clamp(0.0, 1.0)
     })
-}
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let (ws, wc) = (-std::f32::consts::TAU / len as f32).sin_cos();
-        for s in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in s..s + len / 2 {
-                let m = k + len / 2;
-                let (tr, ti) = (re[m] * cr - im[m] * ci, re[m] * ci + im[m] * cr);
-                (re[m], im[m]) = (re[k] - tr, im[k] - ti);
-                re[k] += tr;
-                im[k] += ti;
-                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
-            }
-        }
-        len <<= 1;
-    }
 }
 
 #[cfg(test)]
@@ -379,10 +376,10 @@ mod tests {
     fn a_tone_lights_up_its_band() {
         for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
             let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
-            let b = bands(&ring, 0, 48000.0);
+            let b = bands_from_mag(&smooth_core::beat::magnitudes(&ring, 0), 48000.0);
             let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
             assert_eq!(top, band, "{hz} Hz: {b:?}");
         }
-        assert_eq!(bands(&vec![0.0; N], 0, 48000.0), [0.0; BANDS]);
+        assert_eq!(bands_from_mag(&smooth_core::beat::magnitudes(&vec![0.0; N], 0), 48000.0), [0.0; BANDS]);
     }
 }

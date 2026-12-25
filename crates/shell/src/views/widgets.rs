@@ -366,7 +366,20 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
 fn github(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let user = &st.cfg.feeds.github;
-    title(ui, &mut a, "GitHub", user);
+    let url = smooth_core::feeds::github_url(user);
+    let mut h = a.cut_top(24.0);
+    a.cut_top(6.0);
+    if let Some(u) = &url {
+        let tw = ui.p.measure(user, 12.5, 400);
+        let w = (tw + 34.0).min((h.w - 72.0).max(40.0));
+        let mut btn = h.cut_right(w);
+        ui.spot(btn, &format!("{}: {user}", tr("Open profile")), 8.0, Act::Url(u.clone()));
+        btn = btn.inset(7.0, 0.0);
+        ui.p.icon(g::WINDOW, btn.cut_right(12.0), 10.5, c.faint);
+        btn.cut_right(4.0);
+        ui.right(user, btn, 12.5, 400, c.dim);
+    }
+    ui.text("GitHub", h, 15.0, 600, c.text);
     if user.is_empty() || st.github.is_empty() {
         ui.empty(rect(a.x, a.y, a.w, a.h - 46.0), g::CODE, if user.is_empty() { tr("Whose contributions?") } else { tr("Nothing to show yet") }, tr("Enter a user name in settings"));
         ui.button(a.cut_bottom(36.0), None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Feeds)));
@@ -390,8 +403,10 @@ fn github(ui: &mut Ui, mut a: Rect) {
             ui.p.fill(rect(a.x + (n / 7) as f32 * cell, a.y + (n % 7) as f32 * cell, cell - 3.0, cell - 3.0), 3.4, level_color(&c, d.1));
         }
     }
-    let area = rect(a.x, a.y, a.w, 7.0 * cell);
-    ui.spot(area, tr("Open profile"), 6.0, Act::Url(format!("https://github.com/{user}"))).glow = None;
+    if let Some(u) = url {
+        let area = rect(a.x, a.y, a.w, 7.0 * cell);
+        ui.spot(area, tr("Open profile"), 6.0, Act::Url(u)).glow = None;
+    }
 }
 fn streak(st: &State, today: Date) -> u64 {
     let n = |d: Date| st.github.iter().find(|x| x.0 == d).map_or(0, |x| x.2);

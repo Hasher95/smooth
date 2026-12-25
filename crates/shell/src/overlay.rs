@@ -332,6 +332,9 @@ impl Overlay {
                     if was_island != now_island {
                         s.glass.set_shadow(if now_island { &self.style.close } else { &self.style.shadow })?;
                     }
+                    if *i == Island::Pill && (!now_island || !s.page.has_wave()) {
+                        let _ = s.glass.beat_off(Duration::from_millis(180));
+                    }
                     if opens || held {
                         s.glass.lift(0.0, motion.feedback())?;
                         // Panels lie above the other islands.
@@ -635,6 +638,16 @@ impl Overlay {
     }
     pub fn has_wave(&self) -> bool {
         self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
+    }
+    pub fn beat(&self, col: smooth_core::color::Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration) {
+        if let Some(s) = self.surface(Slot::Bar(Island::Pill)).filter(|s| self.side.shows(Island::Pill) && matches!(s.what, What::Island(Island::Pill)) && s.page.has_wave()) {
+            let _ = s.glass.beat(col, dark, aura, rim, kick, time);
+        }
+    }
+    pub fn beat_off(&self, time: Duration) {
+        if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
+            let _ = s.glass.beat_off(time);
+        }
     }
 
     /// Send islands over the edge (`false`) or bring them back (`true`), in a wave that starts at

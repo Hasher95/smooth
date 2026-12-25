@@ -96,6 +96,15 @@ pub fn weather(json: &str) -> Option<Weather> {
     })
 }
 
+/// Profile URL for a configured GitHub username, or `None` if blank or invalid.
+pub fn github_url(user: &str) -> Option<String> {
+    let handle = user.trim().trim_end_matches('/').rsplit(['/', '@']).next()?.trim();
+    if handle.is_empty() || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    Some(format!("https://github.com/{handle}"))
+}
+
 /// The public contributions calendar of a GitHub profile: `(date, level 0-4, count)`, oldest first.
 pub fn contributions(html: &str) -> Vec<(Date, u8, u32)> {
     let attr = |tag: &str, k: &str| -> Option<String> {
@@ -167,5 +176,13 @@ mod tests {
     #[test]
     fn reads_steam() {
         assert_eq!(vdf("\"AppState\"\n{\n\t\"appid\"\t\t\"322170\"\n\t\"name\"\t\t\"Geometry Dash\"\n}", "name"), ["Geometry Dash"]);
+    }
+    #[test]
+    fn builds_safe_github_profile_urls() {
+        assert_eq!(github_url("Hasher95").as_deref(), Some("https://github.com/Hasher95"));
+        assert_eq!(github_url("@Hasher95").as_deref(), Some("https://github.com/Hasher95"));
+        assert_eq!(github_url("https://github.com/Hasher95/").as_deref(), Some("https://github.com/Hasher95"));
+        assert_eq!(github_url(""), None);
+        assert_eq!(github_url("bad user"), None);
     }
 }
