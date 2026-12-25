@@ -50,7 +50,7 @@ choice!(
 );
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl });
+choice!(Lang { Auto, En, Fr, Pl });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
@@ -93,6 +93,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -103,7 +104,7 @@ pub enum Island {
 
 impl Island {
     pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
+        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -151,6 +152,7 @@ pub struct Look {
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
+    pub sheen: bool,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -276,6 +278,7 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
+            sheen: true,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,

@@ -108,10 +108,25 @@ pub struct Shape {
 struct BeatLayer {
     /// Soft album-coloured glow inside the clipped glass, behind text and cover.
     aura: SpriteVisual,
+    aura_stops: [CompositionColorGradientStop; 3],
     /// Album-coloured highlight over the 1px rim.
     rim: ShapeVisual,
+    rim_stops: [CompositionColorGradientStop; 2],
     color: Cell<Color>,
     dark: Cell<bool>,
+    first_color: Cell<bool>,
+    active: Cell<bool>,
+}
+
+struct ShineLayer {
+    /// Subtle specular reflection inside the clipped glass following the pointer.
+    glow: SpriteVisual,
+    glow_brush: CompositionRadialGradientBrush,
+    /// Matching specular highlight along the 1px glass rim.
+    rim: ShapeVisual,
+    rim_brush: CompositionRadialGradientBrush,
+    dark: Cell<bool>,
+    scale: Cell<f32>,
     active: Cell<bool>,
 }
 
@@ -136,6 +151,7 @@ pub struct Glass {
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
     beat: RefCell<Option<BeatLayer>>,
+    shine: RefCell<Option<ShineLayer>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -212,6 +228,7 @@ impl Glass {
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
             beat: RefCell::new(None),
+            shine: RefCell::new(None),
         })
     }
 
@@ -281,6 +298,14 @@ impl Glass {
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
+        if let Some(s) = &*self.shine.borrow() {
+            s.active.set(false);
+            let _ = fade(&s.glow, None, 0.0, Duration::ZERO, Duration::ZERO);
+            let _ = fade(&s.rim, None, 0.0, Duration::ZERO, Duration::ZERO);
+            // Force gradient stops to rebuild for the new theme on next hover.
+            s.scale.set(-1.0);
+        }
+
         self.set_shadow(if close { &s.close } else { &s.shadow })
     }
 
@@ -300,8 +325,85 @@ impl Glass {
         self.content.Parent()?.cast::<Visual>()?.SetSize(s)
     }
 
+    /// Subtle Liquid Glass specular highlight following the pointer `(lx, ly)` in glass-local physical pixels.
+    pub fn shine_at(&self, lx: f32, ly: f32, scale: f32, dark: bool) -> Result<()> {
+        if !self.visible() || self.leaving() {
+            return Ok(());
+        }
+        let c = &self.gfx.compositor;
+        if self.shine.borrow().is_none() {
+            let glow = c.CreateSpriteVisual()?;
+            glow.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            glow.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            glow.SetOpacity(0.0)?;
+            let glow_brush = c.CreateRadialGradientBrush()?;
+            glow_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+            glow.SetBrush(&glow_brush)?;
+            self.tint.Parent()?.Children()?.InsertAbove(&glow, &self.tint)?;
+
+            let rim = c.CreateShapeVisual()?;
+            rim.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            rim.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
+            rim.SetOpacity(0.0)?;
+            let line = c.CreateRoundedRectangleGeometry()?;
+            line.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
+            line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+            let shape = c.CreateSpriteShapeWithGeometry(&line)?;
+            shape.SetStrokeThickness(1.0)?;
+            let rim_brush = c.CreateRadialGradientBrush()?;
+            rim_brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+            shape.SetStrokeBrush(&rim_brush)?;
+            rim.Shapes()?.Append(&shape)?;
+            self.root.Children()?.InsertAbove(&rim, &self.rim)?;
+
+            self.shine.replace(Some(ShineLayer { glow, glow_brush, rim, rim_brush, dark: Cell::new(!dark), scale: Cell::new(-1.0), active: Cell::new(false) }));
+        }
+        if let Some(s) = &*self.shine.borrow() {
+            if s.dark.get() != dark || (s.scale.get() - scale).abs() > 0.001 {
+                let glow_r = 145.0 * scale;
+                let rim_r = 115.0 * scale;
+                s.glow_brush.SetEllipseRadius(Vector2 { X: glow_r, Y: glow_r })?;
+                s.rim_brush.SetEllipseRadius(Vector2 { X: rim_r, Y: rim_r })?;
+                let glow_stops = if dark { [(0.0, 0.13), (0.36, 0.055), (0.72, 0.015), (1.0, 0.0)] } else { [(0.0, 0.34), (0.36, 0.15), (0.72, 0.035), (1.0, 0.0)] };
+                let rim_stops = if dark { [(0.0, 0.58), (0.35, 0.28), (0.70, 0.07), (1.0, 0.0)] } else { [(0.0, 0.90), (0.35, 0.45), (0.70, 0.12), (1.0, 0.0)] };
+                let g_list = s.glow_brush.ColorStops()?;
+                g_list.Clear()?;
+                for (at, a) in glow_stops {
+                    g_list.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(Color::WHITE.alpha(a)))?)?;
+                }
+                let r_list = s.rim_brush.ColorStops()?;
+                r_list.Clear()?;
+                for (at, a) in rim_stops {
+                    r_list.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(Color::WHITE.alpha(a)))?)?;
+                }
+                s.dark.set(dark);
+                s.scale.set(scale);
+            }
+            let pt = Vector2 { X: lx, Y: ly };
+            s.glow_brush.SetEllipseCenter(pt)?;
+            s.rim_brush.SetEllipseCenter(pt)?;
+            if !s.active.replace(true) {
+                fade(&s.glow, None, 1.0, Duration::from_millis(130), Duration::ZERO)?;
+                fade(&s.rim, None, 1.0, Duration::from_millis(130), Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shine_off(&self, time: Duration) -> Result<()> {
+        if let Some(s) = &*self.shine.borrow() {
+            if s.active.replace(false) {
+                fade(&s.glow, None, 0.0, time, Duration::ZERO)?;
+                fade(&s.rim, None, 0.0, time, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Pulse the glass softly with the music without repainting its content.
-    pub fn beat(&self, col: Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn beat(&self, col: Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration, crossfade: Duration) -> Result<()> {
         if !self.visible() || self.leaving() {
             return Ok(());
         }
@@ -311,6 +413,17 @@ impl Glass {
             aura_v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             aura_v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
             aura_v.SetOpacity(0.0)?;
+            let aura_brush = c.CreateLinearGradientBrush()?;
+            aura_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            aura_brush.SetEndPoint(Vector2 { X: 1.0, Y: 0.0 })?;
+            let zero = ui_color(Color::BLACK.alpha(0.0));
+            let s0 = c.CreateColorGradientStopWithOffsetAndColor(0.0, zero)?;
+            let s1 = c.CreateColorGradientStopWithOffsetAndColor(0.48, zero)?;
+            let s2 = c.CreateColorGradientStopWithOffsetAndColor(1.0, zero)?;
+            aura_brush.ColorStops()?.Append(&s0)?;
+            aura_brush.ColorStops()?.Append(&s1)?;
+            aura_brush.ColorStops()?.Append(&s2)?;
+            aura_v.SetBrush(&aura_brush)?;
             self.tint.Parent()?.Children()?.InsertAbove(&aura_v, &self.tint)?;
 
             let rim_v = c.CreateShapeVisual()?;
@@ -322,28 +435,49 @@ impl Glass {
             line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
             let shape = c.CreateSpriteShapeWithGeometry(&line)?;
             shape.SetStrokeThickness(1.25)?;
+            let rim_brush = c.CreateLinearGradientBrush()?;
+            rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            let r0 = c.CreateColorGradientStopWithOffsetAndColor(0.0, zero)?;
+            let r1 = c.CreateColorGradientStopWithOffsetAndColor(1.0, zero)?;
+            rim_brush.ColorStops()?.Append(&r0)?;
+            rim_brush.ColorStops()?.Append(&r1)?;
+            shape.SetStrokeBrush(&rim_brush)?;
             rim_v.Shapes()?.Append(&shape)?;
             self.root.Children()?.InsertAbove(&rim_v, &self.rim)?;
 
-            self.beat.replace(Some(BeatLayer { aura: aura_v, rim: rim_v, color: Cell::new(Color::BLACK.alpha(0.0)), dark: Cell::new(!dark), active: Cell::new(false) }));
+            self.beat.replace(Some(BeatLayer {
+                aura: aura_v,
+                aura_stops: [s0, s1, s2],
+                rim: rim_v,
+                rim_stops: [r0, r1],
+                color: Cell::new(Color::BLACK.alpha(0.0)),
+                dark: Cell::new(!dark),
+                first_color: Cell::new(true),
+                active: Cell::new(false),
+            }));
         }
         if let Some(b) = &*self.beat.borrow() {
             if b.color.get() != col || b.dark.get() != dark {
-                let aura_brush = c.CreateLinearGradientBrush()?;
-                aura_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-                aura_brush.SetEndPoint(Vector2 { X: 1.0, Y: 0.0 })?;
-                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(col.alpha(if dark { 0.34 } else { 0.24 })))?)?;
-                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.48, ui_color(col.alpha(if dark { 0.11 } else { 0.08 })))?)?;
-                aura_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(col.alpha(if dark { 0.28 } else { 0.20 })))?)?;
-                b.aura.SetBrush(&aura_brush)?;
-
-                let rim_brush = c.CreateLinearGradientBrush()?;
-                rim_brush.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-                rim_brush.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-                rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(col.alpha(if dark { 0.85 } else { 0.72 })))?)?;
-                rim_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(col.alpha(if dark { 0.30 } else { 0.25 })))?)?;
-                b.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim_brush)?;
-
+                let aura_cols = [ui_color(col.alpha(if dark { 0.34 } else { 0.24 })), ui_color(col.alpha(if dark { 0.11 } else { 0.08 })), ui_color(col.alpha(if dark { 0.28 } else { 0.20 }))];
+                let rim_cols = [ui_color(col.alpha(if dark { 0.85 } else { 0.72 })), ui_color(col.alpha(if dark { 0.30 } else { 0.25 }))];
+                let instant = b.first_color.replace(false) || crossfade.is_zero();
+                let set_stop = |stop: &CompositionColorGradientStop, target: windows::UI::Color| -> Result<()> {
+                    if instant {
+                        stop.SetColor(target)
+                    } else {
+                        let a = c.CreateColorKeyFrameAnimation()?;
+                        a.InsertKeyFrameWithEasingFunction(1.0, target, &ease(c)?)?;
+                        a.SetDuration(span(crossfade))?;
+                        stop.StartAnimation(h!("Color"), &a)
+                    }
+                };
+                for (s, target) in b.aura_stops.iter().zip(aura_cols) {
+                    set_stop(s, target)?;
+                }
+                for (s, target) in b.rim_stops.iter().zip(rim_cols) {
+                    set_stop(s, target)?;
+                }
                 b.color.set(col);
                 b.dark.set(dark);
             }

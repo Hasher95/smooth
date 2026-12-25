@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [pl] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
+/// `what out.png [light] [pl|fr] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -35,14 +35,20 @@ pub fn run(args: &[String]) -> Result<()> {
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        smooth_core::i18n::set_polish(has("pl"));
+        smooth_core::i18n::set_locale(if has("pl") {
+            smooth_core::i18n::Locale::Pl
+        } else if has("fr") {
+            smooth_core::i18n::Locale::Fr
+        } else {
+            smooth_core::i18n::Locale::En
+        });
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         let name = args.first().map_or("bar", |s| s.as_str());
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && !a.contains('=')).collect();
+            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && *a != "fr" && !a.contains('=')).collect();
             // Sharp enough to be seen from up close.
             crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
             let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -435,11 +441,11 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
+    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Gpu, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];
-    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, polish: false });
+    let mut st = State::new(cfg, os::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::locale() });
     let day = Date::new(2026, 5, 14);
     (st.now, st.day) = (day.at(16 * 60 + 29), day);
     st.user = "Ada Nowak".into();
@@ -558,12 +564,24 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)], down: 1.4e6, up: 9.2e4 };
+    st.stats = os::stats::Stats {
+        cpu: 0.41,
+        gpu: 0.34,
+        mem_used: 27 * GB,
+        mem_total: 32 * GB,
+        vram_used: 4_939_212_390,
+        vram_total: 16 * GB,
+        gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+        disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)],
+        down: 1.4e6,
+        up: 9.2e4,
+    };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
+    st.gpu = (0..60).map(|i| 0.18 + 0.28 * (i as f32 * 0.22).cos().abs() + if i % 11 == 0 { 0.18 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
-    st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
+    st.top = [("explorer", 0.12, 0.19, 900), ("notepad", 0.06, 0.08, 420), ("regedit", 0.02, 0.04, 300), ("write", 0.01, 0.02, 210), ("hh", 0.01, 0.01, 120), ("splwow64", 0.0, 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
+        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, gpu: p.2, memory: p.3 << 20 })
         .collect();
     let utc = os::util::now();
     let note =

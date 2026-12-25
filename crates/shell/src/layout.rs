@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     use smooth_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {

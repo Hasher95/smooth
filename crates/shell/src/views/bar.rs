@@ -88,6 +88,8 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
+        Island::Gpu if s.vram_total > 0 => format!("{}, {}", percent(s.gpu), bytes(s.vram_used)),
+        Island::Gpu => percent(s.gpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
@@ -127,6 +129,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("Graphics"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -312,6 +315,16 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
             });
         }
+        Island::Gpu => {
+            let s = &st.stats;
+            gauge(f, s.gpu, g::GPU);
+            f.gap(8.0);
+            f.sized(&percent(s.gpu), "88%", 13.0, 600, c.text);
+            if s.vram_total > 0 {
+                f.gap(6.0);
+                f.sized(&bytes(s.vram_used), &bytes(s.vram_total), 12.5, 400, c.dim);
+            }
+        }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
             let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
@@ -429,7 +442,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
-            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
+            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"], ["fenêtre", "fenêtres"])) };
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
@@ -530,8 +543,14 @@ fn pill(f: &mut Flow, st: &State) {
             let n = list.len() as u64;
             let title = match n {
                 1 => a.title.clone(),
-                _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"]),
-                _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"]),
+                _ if waits => plural(
+                    n,
+                    "agent waits for you",
+                    "agents wait for you",
+                    ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"],
+                    ["agent vous attend", "agents vous attendent"],
+                ),
+                _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"], ["agent au travail", "agents au travail"]),
             };
             let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
             f.add(w.clamp(60.0, 230.0), |ui, r| {
@@ -549,7 +568,7 @@ fn pill(f: &mut Flow, st: &State) {
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
                 match &st.cover {
-                    Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
+                    Some(k) => ui.out.sprites.push(Sprite { key: format!("cover:{}", t.title), r, draw: Drawn::Cover(k.1.clone(), 9.0), magnify: false }),
                     None => ui.picture(&IconRef::App(t.app.clone()), r),
                 }
             });
@@ -558,7 +577,7 @@ fn pill(f: &mut Flow, st: &State) {
             let shown = w.clamp(60.0, 210.0);
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
+                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 5.5, r.w, 18.0), Some(rect(r.x, 22.0, r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
                     ui.out.marquee = Some((title, t.title.clone(), style));
@@ -572,6 +591,22 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(14.0);
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
             f.gap(16.0);
+            if t.duration > 0.0 {
+                let total_w = f.x;
+                if let Some(ui) = &mut f.ui {
+                    let pad = 24.0;
+                    let bar_w = (total_w - pad * 2.0).max(0.0);
+                    if bar_w > 4.0 {
+                        let progress = (t.now() / t.duration).clamp(0.0, 1.0) as f32;
+                        let track = rect(pad, f.h - 4.5, bar_w, 2.0);
+                        let col = music_color(st);
+                        ui.p.fill(track, 1.0, c.track.alpha(if c.dark { 0.36 } else { 0.28 }));
+                        if progress > 0.0 {
+                            ui.p.fill(rect(track.x, track.y, (track.w * progress).max(2.0), track.h), 1.0, col.alpha(0.92));
+                        }
+                    }
+                }
+            }
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };

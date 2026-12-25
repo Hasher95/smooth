@@ -138,7 +138,7 @@ pub struct SystemLook {
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
-    pub polish: bool,
+    pub locale: smooth_core::i18n::Locale,
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -147,13 +147,22 @@ pub fn system_look() -> SystemLook {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
         let mut lang = [0u16; 85];
         windows::Win32::Globalization::GetUserDefaultLocaleName(&mut lang);
+        let primary = windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff;
+        let name = text(&lang);
+        let locale = if primary == 0x15 || name.starts_with("pl") {
+            smooth_core::i18n::Locale::Pl
+        } else if primary == 0x0c || name.starts_with("fr") {
+            smooth_core::i18n::Locale::Fr
+        } else {
+            smooth_core::i18n::Locale::En
+        };
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
         SystemLook {
             dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
+            locale,
         }
     }
 }

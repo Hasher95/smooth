@@ -639,14 +639,20 @@ impl Overlay {
     pub fn has_wave(&self) -> bool {
         self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
     }
-    pub fn beat(&self, col: smooth_core::color::Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn beat(&self, col: smooth_core::color::Color, dark: bool, aura: f32, rim: f32, kick: f32, time: Duration, crossfade: Duration) {
         if let Some(s) = self.surface(Slot::Bar(Island::Pill)).filter(|s| self.side.shows(Island::Pill) && matches!(s.what, What::Island(Island::Pill)) && s.page.has_wave()) {
-            let _ = s.glass.beat(col, dark, aura, rim, kick, time);
+            let _ = s.glass.beat(col, dark, aura, rim, kick, time, crossfade);
         }
     }
     pub fn beat_off(&self, time: Duration) {
         if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
             let _ = s.glass.beat_off(time);
+        }
+    }
+    pub fn shine_off_all(&self, time: Duration) {
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()) {
+            let _ = s.glass.shine_off(time);
         }
     }
 

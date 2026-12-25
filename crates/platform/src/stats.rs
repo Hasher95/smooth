@@ -1,10 +1,13 @@
-//! Processor, memory, disks, network traffic. Read only while something shows them.
+//! Processor, memory, graphics, disks, network traffic. Read only while something shows them.
+use std::collections::HashMap;
 use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
@@ -20,8 +23,13 @@ pub struct Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// 0–1 overall hardware GPU utilization.
+    pub gpu: f32,
     pub mem_used: u64,
     pub mem_total: u64,
+    pub vram_used: u64,
+    pub vram_total: u64,
+    pub gpu_name: String,
     pub disks: Vec<Disk>,
     /// Bytes per second.
     pub down: f64,
@@ -31,15 +39,258 @@ pub struct Stats {
 pub struct Process {
     pub exe: String,
     pub cpu: f32,
+    pub gpu: f32,
     pub memory: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopBy {
+    Memory,
+    Cpu,
+    Gpu,
+}
+
+#[derive(Clone, Debug)]
+struct GpuAdapter {
+    name: String,
+    vram_total: u64,
+    luid_key: String,
+}
+
+struct GpuPdh {
+    query: PDH_HQUERY,
+    eng_counter: PDH_HCOUNTER,
+    mem_counter: PDH_HCOUNTER,
+}
+
+impl Drop for GpuPdh {
+    fn drop(&mut self) {
+        if !self.query.is_invalid() {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+impl GpuPdh {
+    fn open() -> Option<Self> {
+        unsafe {
+            let mut query = PDH_HQUERY::default();
+            if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                return None;
+            }
+            let mut eng_counter = PDH_HCOUNTER::default();
+            let mut mem_counter = PDH_HCOUNTER::default();
+            if PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut eng_counter) != 0
+                || PdhAddEnglishCounterW(query, w!(r"\GPU Adapter Memory(*)\Dedicated Usage"), 0, &mut mem_counter) != 0
+            {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            let _ = PdhCollectQueryData(query);
+            Some(Self { query, eng_counter, mem_counter })
+        }
+    }
+
+    fn read_doubles(&self, counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+        let mut buf_bytes = 0u32;
+        let mut count = 0u32;
+        unsafe {
+            let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_bytes, &mut count, None);
+            if st != PDH_MORE_DATA || buf_bytes == 0 {
+                return vec![];
+            }
+            // Align buffer properly for PDH_FMT_COUNTERVALUE_ITEM_W (contains pointers and u64).
+            let words = (buf_bytes as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_bytes, &mut count, Some(ptr)) != 0 {
+                return vec![];
+            }
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            slice
+                .iter()
+                .filter_map(|item| {
+                    let cs = item.FmtValue.CStatus;
+                    if cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA {
+                        return None;
+                    }
+                    if item.szName.is_null() {
+                        return None;
+                    }
+                    let name = item.szName.to_string().ok()?;
+                    let v = item.FmtValue.Anonymous.doubleValue;
+                    v.is_finite().then_some((name, v))
+                })
+                .collect()
+        }
+    }
+
+    fn read_large(&self, counter: PDH_HCOUNTER) -> Vec<(String, i64)> {
+        let mut buf_bytes = 0u32;
+        let mut count = 0u32;
+        unsafe {
+            let st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut count, None);
+            if st != PDH_MORE_DATA || buf_bytes == 0 {
+                return vec![];
+            }
+            let words = (buf_bytes as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut buf_bytes, &mut count, Some(ptr)) != 0 {
+                return vec![];
+            }
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            slice
+                .iter()
+                .filter_map(|item| {
+                    let cs = item.FmtValue.CStatus;
+                    if cs != PDH_CSTATUS_VALID_DATA && cs != PDH_CSTATUS_NEW_DATA {
+                        return None;
+                    }
+                    if item.szName.is_null() {
+                        return None;
+                    }
+                    let name = item.szName.to_string().ok()?;
+                    Some((name, item.FmtValue.Anonymous.largeValue))
+                })
+                .collect()
+        }
+    }
+}
+
+#[derive(Default)]
+struct GpuSampler {
+    adapter: Option<Option<GpuAdapter>>,
+    pdh: Option<GpuPdh>,
+    per_pid: HashMap<u32, f32>,
+}
+
+impl GpuSampler {
+    fn adapter(&mut self) -> Option<&GpuAdapter> {
+        self.adapter.get_or_insert_with(discover_gpu).as_ref()
+    }
+
+    fn sample(&mut self, active: bool) -> (f32, u64, u64, String) {
+        if !active {
+            // Release PDH handles completely while nothing shows GPU metrics.
+            self.pdh = None;
+            self.per_pid.clear();
+            return (0.0, 0, 0, String::new());
+        }
+        let Some(adapter) = self.adapter().cloned() else {
+            return (0.0, 0, 0, String::new());
+        };
+        if self.pdh.is_none() {
+            self.pdh = GpuPdh::open();
+            self.per_pid.clear();
+            return (0.0, 0, adapter.vram_total, adapter.name);
+        }
+        let Some(pdh) = &self.pdh else {
+            return (0.0, 0, adapter.vram_total, adapter.name);
+        };
+        unsafe {
+            if PdhCollectQueryData(pdh.query) != 0 {
+                return (0.0, 0, adapter.vram_total, adapter.name);
+            }
+        }
+        let eng_raw = pdh.read_doubles(pdh.eng_counter);
+        let mem_raw = pdh.read_large(pdh.mem_counter);
+        let eng_refs: Vec<(&str, f64)> = eng_raw.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+        let mem_refs: Vec<(&str, i64)> = mem_raw.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+        let (gpu, per_pid) = aggregate_gpu_engines(&eng_refs, &adapter.luid_key);
+        let vram_used = aggregate_vram(&mem_refs, &adapter.luid_key);
+        self.per_pid = per_pid;
+        (gpu, vram_used, adapter.vram_total, adapter.name)
+    }
+}
+
+fn discover_gpu() -> Option<GpuAdapter> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<GpuAdapter> = None;
+        let mut fallback: Option<GpuAdapter> = None;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let cand = GpuAdapter {
+                name: crate::util::text(&desc.Description),
+                vram_total: desc.DedicatedVideoMemory as u64,
+                luid_key: format!("luid_0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+            };
+            if cand.vram_total > 0 {
+                if best.as_ref().is_none_or(|b| cand.vram_total > b.vram_total) {
+                    best = Some(cand);
+                }
+            } else if fallback.is_none() {
+                fallback = Some(cand);
+            }
+        }
+        best.or(fallback)
+    }
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    haystack.to_ascii_lowercase().contains(needle_lower)
+}
+
+/// Pure aggregation over `\GPU Engine(*)\Utilization Percentage` samples for one adapter LUID.
+/// Returns `(overall_utilization_0_to_1, per_pid_utilization_0_to_1)`.
+fn aggregate_gpu_engines(items: &[(&str, f64)], luid_key: &str) -> (f32, HashMap<u32, f32>) {
+    let luid_lower = luid_key.to_ascii_lowercase();
+    let mut by_engine: HashMap<String, f64> = HashMap::new();
+    let mut by_pid_engine: HashMap<(u32, String), f64> = HashMap::new();
+    for &(name, val) in items {
+        if val <= 0.0 || !val.is_finite() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.contains(&luid_lower) {
+            continue;
+        }
+        let Some(pos) = lower.find("phys_") else { continue };
+        let engine = lower[pos..].to_string();
+        *by_engine.entry(engine.clone()).or_insert(0.0) += val;
+        if let Some(rest) = lower.strip_prefix("pid_") {
+            if let Some((pid_s, _)) = rest.split_once('_') {
+                if let Ok(pid) = pid_s.parse::<u32>() {
+                    *by_pid_engine.entry((pid, engine)).or_insert(0.0) += val;
+                }
+            }
+        }
+    }
+    let total = (by_engine.values().copied().fold(0.0f64, f64::max) / 100.0).clamp(0.0, 1.0) as f32;
+    let mut per_pid: HashMap<u32, f32> = HashMap::new();
+    for ((pid, _), sum) in by_pid_engine {
+        let u = (sum / 100.0).clamp(0.0, 1.0) as f32;
+        per_pid.entry(pid).and_modify(|e| *e = e.max(u)).or_insert(u);
+    }
+    (total, per_pid)
+}
+
+/// Pure aggregation over `\GPU Adapter Memory(*)\Dedicated Usage` samples for one adapter LUID.
+fn aggregate_vram(items: &[(&str, i64)], luid_key: &str) -> u64 {
+    let luid_lower = luid_key.to_ascii_lowercase();
+    let mut total = 0u64;
+    for &(name, val) in items {
+        if val > 0 && contains_ci(name, &luid_lower) {
+            total = total.saturating_add(val as u64);
+        }
+    }
+    total
 }
 
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
     net: Option<(u64, u64, Instant)>,
-    per_process: std::collections::HashMap<u32, u64>,
+    per_process: HashMap<u32, u64>,
     process_total: u64,
+    gpu: GpuSampler,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -55,7 +306,7 @@ fn cpu_times() -> (u64, u64) {
 }
 
 impl Sampler {
-    pub fn sample(&mut self) -> Stats {
+    pub fn sample(&mut self, want_gpu: bool) -> Stats {
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -64,6 +315,7 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
+        let (gpu, vram_used, vram_total, gpu_name) = self.gpu.sample(want_gpu);
         let (rx, tx) = traffic();
         let now = Instant::now();
         let (mut down, mut up) = (0.0, 0.0);
@@ -72,13 +324,24 @@ impl Sampler {
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
         self.net = Some((rx, tx, now));
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: disks(), down, up }
+        Stats {
+            cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 },
+            gpu,
+            mem_used: m.ullTotalPhys - m.ullAvailPhys,
+            mem_total: m.ullTotalPhys,
+            vram_used,
+            vram_total,
+            gpu_name,
+            disks: disks(),
+            down,
+            up,
+        }
     }
 
     /// The hungriest programs, processes of one program added together.
-    pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
+    pub fn top(&mut self, n: usize, by: TopBy) -> Vec<Process> {
         let mut out: Vec<Process> = vec![];
-        let mut seen = std::collections::HashMap::new();
+        let mut seen = HashMap::new();
         let (_, total) = cpu_times();
         let dt = total.saturating_sub(self.process_total).max(1);
         unsafe {
@@ -97,14 +360,16 @@ impl Sampler {
                     let _ = CloseHandle(p);
                     let used = ft(k) + ft(u);
                     let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
+                    let gpu = self.gpu.per_pid.get(&pid).copied().unwrap_or(0.0);
                     seen.insert(pid, used);
                     if !exe.is_empty() {
                         match out.iter_mut().find(|o| o.exe == exe) {
                             Some(o) => {
                                 o.cpu += cpu;
+                                o.gpu = (o.gpu + gpu).min(1.0);
                                 o.memory += c.PrivateUsage as u64;
                             }
-                            None => out.push(Process { exe, cpu, memory: c.PrivateUsage as u64 }),
+                            None => out.push(Process { exe, cpu, gpu, memory: c.PrivateUsage as u64 }),
                         }
                     }
                 }
@@ -114,10 +379,10 @@ impl Sampler {
         }
         self.per_process = seen;
         self.process_total = total;
-        if by_memory {
-            out.sort_by_key(|p| std::cmp::Reverse(p.memory));
-        } else {
-            out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+        match by {
+            TopBy::Memory => out.sort_by_key(|p| std::cmp::Reverse(p.memory)),
+            TopBy::Cpu => out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory))),
+            TopBy::Gpu => out.sort_by(|a, b| b.gpu.total_cmp(&a.gpu).then(b.memory.cmp(&a.memory))),
         }
         out.truncate(n);
         out
@@ -157,4 +422,50 @@ pub fn disks() -> Vec<Disk> {
             (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_engine_aggregation_filters_luid_and_picks_busiest_engine() {
+        let luid = "luid_0x00000000_0x00012486";
+        let samples = [
+            ("pid_100_luid_0x00000000_0x00012486_phys_0_eng_0_engtype_3D", 18.5),
+            ("pid_200_luid_0x00000000_0x00012486_phys_0_eng_0_engtype_3d", 24.0),
+            ("pid_100_luid_0x00000000_0x00012486_phys_0_eng_2_engtype_videodecode", 30.0),
+            ("pid_200_luid_0x00000000_0x00012486_phys_0_eng_4_engtype_copy", 5.0),
+            // Different adapter must be ignored.
+            ("pid_300_luid_0x00000000_0x00014fcd_phys_0_eng_0_engtype_3d", 95.0),
+            // Invalid / negative values must be ignored.
+            ("pid_400_luid_0x00000000_0x00012486_phys_0_eng_0_engtype_3d", -1.0),
+            ("pid_400_luid_0x00000000_0x00012486_phys_0_eng_0_engtype_3d", f64::NAN),
+        ];
+        let (total, per_pid) = aggregate_gpu_engines(&samples, luid);
+        assert!((total - 0.425).abs() < 0.001, "expected 0.425, got {total}");
+        assert!((per_pid[&100] - 0.30).abs() < 0.001);
+        assert!((per_pid[&200] - 0.24).abs() < 0.001);
+        assert!(!per_pid.contains_key(&300));
+        assert!(!per_pid.contains_key(&400));
+    }
+
+    #[test]
+    fn gpu_engine_aggregation_clamps_above_hundred_percent() {
+        let samples = [("pid_1_luid_0x00000000_0x0001_phys_0_eng_0_engtype_3d", 70.0), ("pid_2_luid_0x00000000_0x0001_phys_0_eng_0_engtype_3d", 60.0)];
+        let (total, _) = aggregate_gpu_engines(&samples, "luid_0x00000000_0x0001");
+        assert_eq!(total, 1.0);
+    }
+
+    #[test]
+    fn vram_aggregation_filters_luid_and_ignores_negatives() {
+        let luid = "luid_0x00000000_0x00012486";
+        let samples = [
+            ("luid_0x00000000_0x00012486_phys_0", 2_000_000_000),
+            ("LUID_0x00000000_0x00012486_phys_1", 500_000_000),
+            ("luid_0x00000000_0x00014fcd_phys_0", 900_000_000),
+            ("luid_0x00000000_0x00012486_phys_2", -42),
+        ];
+        assert_eq!(aggregate_vram(&samples, luid), 2_500_000_000);
+    }
 }

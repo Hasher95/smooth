@@ -122,7 +122,7 @@ impl Frame {
 pub struct Wave {
     pub visual: ShapeVisual,
     props: CompositionPropertySet,
-    shapes: Vec<CompositionSpriteShape>,
+    brush: CompositionColorBrush,
 }
 const BAR: [&HSTRING; 5] = [h!("a"), h!("b"), h!("c"), h!("d"), h!("e")];
 
@@ -133,9 +133,9 @@ impl Wave {
         visual.SetSize(v2(r.w, r.h))?;
         visual.SetOffset(v3(r.x, r.y))?;
         let props = c.CreatePropertySet()?;
+        let brush = c.CreateColorBrushWithColor(ui_color(col))?;
         let step = r.w / BAR.len() as f32;
         let w = (step * 0.62).round().max(2.0);
-        let mut shapes = vec![];
         for (i, n) in BAR.iter().enumerate() {
             props.InsertScalar(n, 0.0)?;
             let geo = c.CreateRoundedRectangleGeometry()?;
@@ -148,16 +148,22 @@ impl Wave {
                 geo.StartAnimation(name, &e)?;
             }
             let s = c.CreateSpriteShapeWithGeometry(&geo)?;
+            s.SetFillBrush(&brush)?;
             visual.Shapes()?.Append(&s)?;
-            shapes.push(s);
         }
-        let w = Wave { visual, props, shapes };
-        w.color(gfx, col)?;
-        Ok(w)
+        Ok(Wave { visual, props, brush })
     }
-    pub fn color(&self, gfx: &Gfx, col: Color) -> Result<()> {
-        let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
-        self.shapes.iter().try_for_each(|s| s.SetFillBrush(&b))
+    pub fn color(&self, gfx: &Gfx, col: Color, time: Duration) -> Result<()> {
+        let target = ui_color(col);
+        if time.is_zero() {
+            self.brush.SetColor(target)
+        } else {
+            let c = &gfx.compositor;
+            let a = c.CreateColorKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(1.0, target, &crate::glass::ease(c)?)?;
+            a.SetDuration(span(time))?;
+            self.brush.StartAnimation(h!("Color"), &a)
+        }
     }
     /// Loudness of each bar, 0–1; it is reached in `time`.
     pub fn set(&self, levels: &[f32; 5], time: Duration) -> Result<()> {

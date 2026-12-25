@@ -116,7 +116,7 @@ pub struct Services {
     pub net: Sender<net::Cmd>,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
-    pub stats: Sender<Option<bool>>,
+    pub stats: Sender<jobs::StatsAsk>,
     pub clips: Sender<()>,
     pub loader: Loader,
 }
@@ -160,6 +160,7 @@ pub struct App {
     pub last: (i32, i32),
     /// Parts of a wheel step not used yet.
     pub turned: i32,
+    pub track_skip_at: Option<Instant>,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
@@ -264,6 +265,7 @@ impl App {
             pointer: None,
             last: (0, 0),
             turned: 0,
+            track_skip_at: None,
             grab: crate::input::Grab::None,
             focus_tray: false,
             focus: None,
@@ -446,13 +448,14 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
+        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network);
+        let want_gpu = widget == Some(Island::Gpu) || bar && self.st.cfg.bar.order.contains(&Island::Gpu);
         let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
-            // Real numbers as soon as possible: the processor's load needs two looks.
+            // Real numbers as soon as possible: CPU and GPU utilization each need two looks.
             self.after(
                 Tick::Stats,
-                if self.st.cpu.len() < 2 {
+                if self.st.cpu.len() < 2 || want_gpu && self.st.gpu.len() < 2 {
                     250
                 } else if widget.is_some() {
                     1000
@@ -463,14 +466,20 @@ impl App {
         } else if !stats {
             self.cancel(Tick::Stats);
         }
-        // The second hand: a running timer, or a song that is being looked at.
+        // The second hand: a running timer, or a song that is being looked at or showing its progress bar.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+        let pill_progress = self.visible
+            && !self.game
+            && playing
+            && self.st.pill() == Pill::Media
+            && self.st.track.as_ref().is_some_and(|t| t.duration > 0.0)
+            && self.screens.iter().any(|s| s.side.shows(Island::Pill));
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
+        } else if (home || pill_progress) && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -508,15 +517,20 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                let media_tick =
+                    self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) || (self.st.pill() == Pill::Media && self.st.track.as_ref().is_some_and(|t| t.playing && t.duration > 0.0));
+                self.dirty |= topic::TIMER | if media_tick { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
                 let top = match self.shown.panel.as_ref().map(|p| &p.what) {
-                    Some(What::Widget(Island::Memory)) => Some(true),
-                    Some(What::Widget(Island::Cpu)) => Some(false),
+                    Some(What::Widget(Island::Memory)) => Some(os::stats::TopBy::Memory),
+                    Some(What::Widget(Island::Cpu)) => Some(os::stats::TopBy::Cpu),
+                    Some(What::Widget(Island::Gpu)) => Some(os::stats::TopBy::Gpu),
                     _ => None,
                 };
-                let _ = self.to.stats.send(top);
+                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+                let gpu = top == Some(os::stats::TopBy::Gpu) || bar && self.st.cfg.bar.order.contains(&Island::Gpu);
+                let _ = self.to.stats.send(jobs::StatsAsk { gpu, top });
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -856,9 +870,10 @@ impl App {
                         ),
                         Beat::Off => (0.0, 0.0, 0.0),
                     };
+                    let crossfade = if self.motion.reduced { Duration::ZERO } else { Duration::from_millis(380) };
                     for s in self.screens.iter().filter(|s| s.has_wave()) {
                         s.levels(&shown, time);
-                        s.beat(col, self.st.pal.dark, aura, rim, kick, time);
+                        s.beat(col, self.st.pal.dark, aura, rim, kick, time, crossfade);
                     }
                 }
             }
@@ -898,9 +913,13 @@ impl App {
             }
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
+                st.gpu.push_back(s.gpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
                 while st.cpu.len() > 60 {
                     st.cpu.pop_front();
+                }
+                while st.gpu.len() > 60 {
+                    st.gpu.pop_front();
                 }
                 while st.traffic.len() > 60 {
                     st.traffic.pop_front();
@@ -1066,10 +1085,11 @@ impl App {
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
-        smooth_core::i18n::set_polish(match cfg.general.language {
-            Lang::Auto => sys.polish,
-            Lang::En => false,
-            Lang::Pl => true,
+        smooth_core::i18n::set_locale(match cfg.general.language {
+            Lang::Auto => sys.locale,
+            Lang::En => smooth_core::i18n::Locale::En,
+            Lang::Fr => smooth_core::i18n::Locale::Fr,
+            Lang::Pl => smooth_core::i18n::Locale::Pl,
         });
         let dark = match cfg.look.theme {
             Theme::Dark => true,
@@ -1097,6 +1117,9 @@ impl App {
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| self.st.cfg.look.glass == Glass::Wallpaper);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
+            if !self.st.cfg.look.sheen || self.motion.reduced {
+                s.shine_off_all(Duration::ZERO);
+            }
         }
         self.dirty = topic::ALL;
     }
@@ -1539,7 +1562,7 @@ impl App {
                 self.st.screen_day = 0;
                 self.screen_time();
             }
-            What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
+            What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }

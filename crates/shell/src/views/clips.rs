@@ -40,7 +40,7 @@ pub fn draw(ui: &mut Ui) {
 
     let mut foot = a.cut_bottom(20.0);
     a.cut_bottom(12.0);
-    let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"]);
+    let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"], ["élément", "éléments"]);
     let w = ui.p.measure(&n, 11.5, 400) + 4.0;
     ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
     for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
@@ -195,7 +195,7 @@ pub fn about(i: &StashItem) -> String {
         StashKind::Image(_) => i.picture.map_or(String::new(), |p| format!("{} × {}", p.w, p.h)),
         StashKind::Code { from, .. } => format!("{} {from}", tr("Code from")),
         StashKind::Text(t) => match t.chars().filter(|c| !c.is_whitespace()).count() {
-            n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters", ["znak", "znaki", "znaków"]),
+            n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters", ["znak", "znaki", "znaków"], ["caractère", "caractères"]),
             _ => String::new(),
         },
         StashKind::Files(f) => f.first().and_then(|f| f.rsplit_once(['\\', '/'])).map(|(dir, _)| base(dir).to_string()).unwrap_or_default(),

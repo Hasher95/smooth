@@ -211,6 +211,20 @@ impl App {
         }
     }
 
+    /// Update the Liquid Glass specular reflection on a surface, or fade it out when `at` is `None`.
+    fn shine(&mut self, n: usize, slot: Slot, at: Option<(f32, f32)>) {
+        let on = self.st.cfg.look.sheen && !self.motion.reduced;
+        match (on, at) {
+            (true, Some((x, y))) => {
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.glass.shine_at((x - s.rect.x) * cx.scale, (y - s.rect.y) * cx.scale, cx.scale, cx.st.pal.dark));
+            }
+            _ => {
+                let time = if on { Duration::from_millis(220) } else { Duration::from_millis(140) };
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.glass.shine_off(time));
+            }
+        }
+    }
+
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
@@ -221,6 +235,9 @@ impl App {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
+            if let (Some((_, slot, _)), Some(pos)) = (hit, at) {
+                self.shine(n, slot, Some(pos));
+            }
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
@@ -228,6 +245,7 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+                self.shine(k, slot, None);
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
@@ -238,6 +256,7 @@ impl App {
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+            self.shine(n, slot, at);
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
                 self.screens[n].lift(&self.st, i, true, self.motion);
             }
@@ -369,7 +388,8 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                let media_middle = button == Button::Middle && slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media && self.is_island(n, slot);
+                if (button == Button::Left && matches!(slot, Slot::Bar(_))) || media_middle {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -442,6 +462,9 @@ impl App {
                     Button::Middle => match spot.act {
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
+                        _ if slot == Slot::Bar(Island::Pill) && self.st.pill() == Pill::Media && self.is_island(n, slot) => {
+                            self.act(Act::Media(smooth_platform::media::Cmd::Toggle), at);
+                        }
                         _ => {}
                     },
                 }
@@ -583,6 +606,31 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let pill_media = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill))) && self.st.pill() == Pill::Media;
+        if pill_media && win::held(VK_SHIFT) {
+            self.turned += delta;
+            if self.turned.abs() >= 120 {
+                let forward = self.turned > 0;
+                self.turned = 0;
+                let ready = self.track_skip_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(320));
+                if ready {
+                    if let Some(t) = &self.st.track {
+                        let cmd = if forward && t.can_next {
+                            Some(smooth_platform::media::Cmd::Next)
+                        } else if !forward && t.can_prev {
+                            Some(smooth_platform::media::Cmd::Prev)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = cmd {
+                            self.track_skip_at = Some(Instant::now());
+                            let _ = self.to.media.send(c);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.

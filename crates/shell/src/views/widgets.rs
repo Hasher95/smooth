@@ -25,6 +25,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Gpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 74.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
@@ -47,8 +48,11 @@ fn windows<'s>(st: &'s State, id: &str) -> Vec<&'s Win> {
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
     let mut h = a.cut_top(24.0);
     a.cut_top(6.0);
-    let w = ui.p.measure(right, 12.5, 400) + 4.0;
-    ui.right(right, h.cut_right(w), 12.5, 400, ui.c.dim);
+    let left_w = ui.p.measure(s, 15.0, 600) + 12.0;
+    let w = (ui.p.measure(right, 12.5, 400) + 4.0).min((h.w - left_w).max(60.0));
+    if !right.is_empty() {
+        ui.right(right, h.cut_right(w), 12.5, 400, ui.c.dim);
+    }
     ui.text(s, h, 15.0, 600, ui.c.text);
 }
 
@@ -73,7 +77,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
             big(ui, &mut a, v, tr("in use"));
-            top(ui, a, true);
+            top(ui, a, smooth_platform::stats::TopBy::Memory);
         }
         Island::Cpu => {
             title(ui, &mut a, tr("Processor"), "");
@@ -87,7 +91,37 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 h.insert(0, 0.0);
             }
             ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
-            top(ui, a, false);
+            top(ui, a, smooth_platform::stats::TopBy::Cpu);
+        }
+        Island::Gpu => {
+            let s = &st.stats;
+            title(ui, &mut a, tr("Graphics"), &s.gpu_name);
+            let mut r = a.cut_top(80.0);
+            a.cut_top(12.0);
+            ui.card(r);
+            r = r.inset(14.0, 12.0);
+            ui.text(&percent(s.gpu), r.cut_left(86.0), 26.0, 600, c.text);
+            let mut h: Vec<f32> = st.gpu.iter().copied().collect();
+            while h.len() < 60 {
+                h.insert(0, 0.0);
+            }
+            ui.p.chart(r, &h, 2.0, load_color(&c, s.gpu), true);
+            let vr = a.cut_top(62.0);
+            a.cut_top(12.0);
+            ui.card(vr);
+            let mut q = vr.inset(14.0, 12.0);
+            let mut t = q.cut_top(20.0);
+            let label = if s.vram_total > 0 { format!("{} / {}", bytes(s.vram_used), bytes(s.vram_total)) } else { tr("Not available").into() };
+            let lw = ui.p.measure(&label, 12.0, 400) + 4.0;
+            ui.right(&label, t.cut_right(lw), 12.0, 400, c.dim);
+            ui.text(tr("Video memory"), t, 12.5, 600, c.text);
+            let b = rect(q.x, q.bottom() - 9.0, q.w, 7.0);
+            let v = if s.vram_total > 0 { s.vram_used as f32 / s.vram_total as f32 } else { 0.0 };
+            ui.p.fill(b, 3.5, c.track);
+            if v > 0.0 {
+                ui.p.fill(rect(b.x, b.y, (b.w * v.clamp(0.0, 1.0)).max(7.0), b.h), 3.5, load_color(&c, v));
+            }
+            top(ui, a, smooth_platform::stats::TopBy::Gpu);
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
@@ -177,21 +211,32 @@ fn big(ui: &mut Ui, a: &mut Rect, v: f32, what: &str) {
 fn share(v: f32) -> String {
     let p = v * 100.0;
     let s = if p < 9.95 { format!("{p:.1}%") } else { format!("{p:.0}%") };
-    if smooth_core::i18n::polish() {
+    if smooth_core::i18n::decimal_comma() {
         s.replace('.', ",")
     } else {
         s
     }
 }
-fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
+fn top(ui: &mut Ui, mut a: Rect, by: smooth_platform::stats::TopBy) {
+    use smooth_platform::stats::TopBy;
     let (st, c) = (ui.st, ui.c);
-    ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
+    let head = match by {
+        TopBy::Memory => tr("Takes the most memory"),
+        TopBy::Cpu => tr("Works the hardest"),
+        TopBy::Gpu => tr("Uses the most graphics"),
+    };
+    ui.text(head, a.cut_top(28.0), 12.5, 600, c.dim);
     a.cut_top(6.0);
     for p in st.top.iter().take(TOP) {
         let mut r = a.cut_top(38.0);
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
-        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(74.0), 12.5, 600, c.text);
+        let val = match by {
+            TopBy::Memory => bytes(p.memory),
+            TopBy::Cpu => share(p.cpu),
+            TopBy::Gpu => share(p.gpu),
+        };
+        ui.right(&val, r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
     }
 }
@@ -354,7 +399,13 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     }
     if p.spare > 0 {
         ui.text(
-            &plural(p.spare as u64, "reset left to use", "resets left to use", ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"]),
+            &plural(
+                p.spare as u64,
+                "reset left to use",
+                "resets left to use",
+                ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"],
+                ["réinitialisation restante", "réinitialisations restantes"],
+            ),
             q.cut_top(LINE),
             12.0,
             400,

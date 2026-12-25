@@ -77,13 +77,13 @@ fn main() {
             }
             "stats" => {
                 let mut s = stats::Sampler::default();
-                s.sample();
-                s.top(5, false);
+                s.sample(true);
+                s.top(5, stats::TopBy::Cpu);
                 wait(500);
                 let t = Instant::now();
-                println!("{:?} in {:?}", s.sample(), t.elapsed());
+                println!("{:?} in {:?}", s.sample(true), t.elapsed());
                 let t = Instant::now();
-                println!("{:#?} in {:?}", s.top(4, false), t.elapsed());
+                println!("{:#?} in {:?}", s.top(4, stats::TopBy::Gpu), t.elapsed());
             }
             "clip" => println!(
                 "{}",

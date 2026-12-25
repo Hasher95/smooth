@@ -370,7 +370,8 @@ impl Page {
                     Some((at, col, w)) if *at == r => {
                         if *col != c {
                             *col = c;
-                            w.color(cx.gfx, c)?;
+                            let fade = if cx.motion.reduced { Duration::ZERO } else { Duration::from_millis(380) };
+                            w.color(cx.gfx, c, fade)?;
                         }
                     }
                     _ => {
@@ -472,8 +473,8 @@ impl Page {
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
                     if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
+                        // It stands on the edge of the screen; the mark and album cover scale around their middle.
+                        let ground = if matches!(s.draw, Drawn::Mark | Drawn::Cover(..)) { r.h / 2.0 } else { self.ground(cx, r.h) };
                         l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
                     }
                     if fresh && s.magnify {
@@ -485,7 +486,9 @@ impl Page {
                     if self.held.as_deref() != Some(&s.key) {
                         glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
                     }
-                    if fresh && !first {
+                    if matches!(s.draw, Drawn::Cover(..)) && (changed || (fresh && !first)) && !cx.motion.reduced {
+                        scale(&l.visual, Some(0.84), 1.0, cx.motion.bounce(), Duration::ZERO)?;
+                    } else if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
                         scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
                     }
@@ -598,6 +601,18 @@ impl Page {
     }
     pub fn has_wave(&self) -> bool {
         self.wave.is_some()
+    }
+    /// Tactile micro-pop on the album cover when switching tracks.
+    fn pop_cover(&self, cx: &Cx) -> Result<()> {
+        if cx.motion.reduced {
+            return Ok(());
+        }
+        for l in self.sprites.values().filter(|l| matches!(l.sprite.draw, Drawn::Cover(..))) {
+            if let Some((_, pic)) = &l.pic {
+                scale(&pic.visual, Some(0.82), 1.0, cx.motion.bounce(), cx.motion.content_out().mul_f32(0.45))?;
+            }
+        }
+        Ok(())
     }
 
     /// What is at a point of the page. Later spots lie on top of earlier ones.
@@ -791,6 +806,7 @@ impl Surface {
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
         let key = views::key(cx.st, what);
+        let track_switch = matches!(what, What::Island(smooth_core::config::Island::Pill)) && self.key.is_media() && key.is_media() && views::change(&self.key, &key) == views::Change::Page;
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
         if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
@@ -827,6 +843,9 @@ impl Surface {
                     v.SetCenterPoint(Vector3 { X: next.size.w * ax, Y: next.size.h * ay, Z: 0.0 })?;
                     zoom(v, Some(0.95), 1.0, into * 3)?;
                 }
+            }
+            if track_switch {
+                next.pop_cover(cx)?;
             }
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
