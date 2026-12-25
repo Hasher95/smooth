@@ -125,6 +125,7 @@ pub struct Overlay {
     pub ctx: Ctx,
     pub show: isize,
     pub input: isize,
+    pub input_bounds: (i32, i32, i32, i32),
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
@@ -192,6 +193,7 @@ impl Overlay {
             scale,
             show,
             input,
+            input_bounds: (0, 0, 1, 1),
             gfx: gfx.clone(),
             _target: target,
             bars,
@@ -237,6 +239,10 @@ impl Overlay {
     pub fn point(&self, x: i32, y: i32) -> (f32, f32) {
         (x as f32 / self.scale, y as f32 / self.scale)
     }
+    /// Pixels of the desktop as units of the interface on this screen.
+    pub fn desktop_point(&self, sx: i32, sy: i32) -> (f32, f32) {
+        self.point(sx - self.m.x, sy - self.m.y)
+    }
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
@@ -272,7 +278,7 @@ impl Overlay {
     }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
-        let (m, h) = (&self.m, ((layout::STRIP + 4.0 - layout::MARGIN) * self.scale).round() as i32);
+        let (m, h) = (&self.m, (layout::BAR_TOP * self.scale).round() as i32);
         match st.cfg.bar.edge {
             Edge::Bottom => (m.x, m.y + m.h - h, m.x + m.w, m.y + m.h),
             Edge::Top => (m.x, m.y, m.x + m.w, m.y + h),
@@ -312,8 +318,10 @@ impl Overlay {
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
+                    let was_island = matches!(s.what, What::Island(_));
+                    let now_island = matches!(what, What::Island(_));
                     let held = shown.held.is_some_and(|h| h.0 == *i);
-                    let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
+                    let opens = was_island && !now_island;
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
@@ -321,6 +329,9 @@ impl Overlay {
                         _ => motion.panel(),
                     };
                     s.update(&cx, &what, *r, dirty, spring)?;
+                    if was_island != now_island {
+                        s.glass.set_shadow(if now_island { &self.style.close } else { &self.style.shadow })?;
+                    }
                     if opens || held {
                         s.glass.lift(0.0, motion.feedback())?;
                         // Panels lie above the other islands.
@@ -522,7 +533,12 @@ impl Overlay {
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
         }
         if v != self.region {
-            win::region(self.input, &v);
+            let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
+            if bounds != self.input_bounds {
+                win::place(self.input, self.m.x + bounds.0, self.m.y + bounds.1, bounds.2, bounds.3);
+                self.input_bounds = bounds;
+            }
+            win::region(self.input, (bounds.0, bounds.1), &v);
             self.region = v;
         }
     }
@@ -626,7 +642,7 @@ impl Overlay {
     fn carry(&self, st: &State, motion: Motion, from: Option<f32>, which: impl Fn(Island) -> Option<bool>) -> Duration {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let x = from.unwrap_or(self.ctx.w / 2.0);
-        let dy = if st.cfg.bar.edge == Edge::Bottom { 76.0 } else { -76.0 } * self.scale;
+        let dy = if st.cfg.bar.edge == Edge::Bottom { 80.0 } else { -80.0 } * self.scale;
         // The pill alone comes out from below itself.
         let far = |r: Rect| if self.alone { 0.0 } else { (r.x - x).max(x - r.right()).max(0.0) };
         let list: Vec<_> = self.bar.iter().filter_map(|(i, s)| Some((*i, s, &self.carriers.iter().find(|c| c.0 == *i)?.1, which(*i)?))).collect();

@@ -37,25 +37,44 @@ pub enum Backdrop {
     Solid,
 }
 
-pub struct GlassStyle {
-    pub backdrop: Backdrop,
-    pub shadow: CompositionNineGridBrush,
-    pub shadow_reach: f32,
+/// One drop-shadow preset: nine-grid brush, reach and vertical drop, in physical pixels.
+#[derive(Clone)]
+pub struct Shadow {
+    pub brush: CompositionNineGridBrush,
+    pub reach: f32,
+    pub drop: f32,
 }
 
-impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+impl Shadow {
+    fn new(gfx: &Rc<Gfx>, reach: f32, corner: f32, drop: f32, strength: f32) -> Result<Shadow> {
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
         let px = shadow_pixels(n, reach, corner, strength);
         let layer = gfx.layer()?;
         layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         layer.stretch()?;
-        let nine = gfx.compositor.CreateNineGridBrush()?;
-        nine.SetInsets(inset)?;
-        nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        let brush = gfx.compositor.CreateNineGridBrush()?;
+        brush.SetInsets(inset)?;
+        brush.SetSource(layer.brush())?;
+        Ok(Shadow { brush, reach, drop })
+    }
+}
+
+pub struct GlassStyle {
+    pub backdrop: Backdrop,
+    /// Floating panels, popovers and menus.
+    pub shadow: Shadow,
+    /// Tighter, subtler shadow for low-elevation glass resting near the screen edge.
+    pub close: Shadow,
+}
+
+impl GlassStyle {
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        let shadow = Shadow::new(gfx, reach, corner, (reach * 0.18).round(), strength)?;
+        let (close_reach, close_corner) = ((18.0 * scale).round(), (20.0 * scale).round());
+        let close = Shadow::new(gfx, close_reach, close_corner, (close_reach * 0.14).round(), strength * 0.68)?;
+        Ok(GlassStyle { backdrop, shadow, close })
     }
 }
 
@@ -201,7 +220,7 @@ impl Glass {
         Ok(x)
     }
 
-    pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+    pub fn style(&self, s: &GlassStyle, p: &Palette, close: bool) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
@@ -219,7 +238,7 @@ impl Glass {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
+                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow.reach * 0.6))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
@@ -250,10 +269,14 @@ impl Glass {
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
-        self.shadow.SetBrush(&s.shadow)?;
-        let r = s.shadow_reach;
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
-        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+        self.set_shadow(if close { &s.close } else { &s.shadow })
+    }
+
+    pub fn set_shadow(&self, s: &Shadow) -> Result<()> {
+        self.shadow.SetBrush(&s.brush)?;
+        let r = s.reach;
+        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", s.drop)))?)?;
+        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -487,4 +510,31 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(px: &[u8], n: u32, x: u32, y: u32) -> u8 {
+        px[((y * n + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn close_shadow_is_tighter_and_softer_than_panel_shadow() {
+        let (p_reach, p_corner) = (34.0f32, 22.0f32);
+        let p_n = ((p_reach + p_corner) * 2.0) as u32 + 2;
+        let panel = shadow_pixels(p_n, p_reach, p_corner, 1.0);
+
+        let (c_reach, c_corner) = (18.0f32, 20.0f32);
+        let c_n = ((c_reach + c_corner) * 2.0) as u32 + 2;
+        let close = shadow_pixels(c_n, c_reach, c_corner, 0.68);
+
+        let p_mid = p_n / 2;
+        let c_mid = c_n / 2;
+        assert!(alpha_at(&close, c_n, c_mid, c_reach as u32) < alpha_at(&panel, p_n, p_mid, p_reach as u32));
+        assert!(alpha_at(&close, c_n, c_mid, c_reach as u32 - 10) < alpha_at(&panel, p_n, p_mid, p_reach as u32 - 10));
+        assert_eq!(alpha_at(&close, c_n, c_mid, 0), 0);
+        assert_eq!(alpha_at(&panel, p_n, p_mid, 0), 0);
+    }
 }
