@@ -361,12 +361,12 @@ impl Glass {
         }
         if let Some(s) = &*self.shine.borrow() {
             if s.dark.get() != dark || (s.scale.get() - scale).abs() > 0.001 {
-                let glow_r = 145.0 * scale;
-                let rim_r = 115.0 * scale;
+                let glow_r = 120.0 * scale;
+                let rim_r = 95.0 * scale;
                 s.glow_brush.SetEllipseRadius(Vector2 { X: glow_r, Y: glow_r })?;
                 s.rim_brush.SetEllipseRadius(Vector2 { X: rim_r, Y: rim_r })?;
-                let glow_stops = if dark { [(0.0, 0.13), (0.36, 0.055), (0.72, 0.015), (1.0, 0.0)] } else { [(0.0, 0.34), (0.36, 0.15), (0.72, 0.035), (1.0, 0.0)] };
-                let rim_stops = if dark { [(0.0, 0.58), (0.35, 0.28), (0.70, 0.07), (1.0, 0.0)] } else { [(0.0, 0.90), (0.35, 0.45), (0.70, 0.12), (1.0, 0.0)] };
+                let glow_stops = if dark { [(0.0, 0.05), (0.38, 0.02), (0.72, 0.005), (1.0, 0.0)] } else { [(0.0, 0.15), (0.38, 0.065), (0.72, 0.015), (1.0, 0.0)] };
+                let rim_stops = if dark { [(0.0, 0.26), (0.36, 0.11), (0.70, 0.025), (1.0, 0.0)] } else { [(0.0, 0.45), (0.36, 0.20), (0.70, 0.045), (1.0, 0.0)] };
                 let g_list = s.glow_brush.ColorStops()?;
                 g_list.Clear()?;
                 for (at, a) in glow_stops {

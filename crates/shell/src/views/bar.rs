@@ -577,7 +577,7 @@ fn pill(f: &mut Flow, st: &State) {
             let shown = w.clamp(60.0, 210.0);
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 5.5, r.w, 18.0), Some(rect(r.x, 22.0, r.w, 16.0))) };
+                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
                     ui.out.marquee = Some((title, t.title.clone(), style));
@@ -594,16 +594,13 @@ fn pill(f: &mut Flow, st: &State) {
             if t.duration > 0.0 {
                 let total_w = f.x;
                 if let Some(ui) = &mut f.ui {
-                    let pad = 24.0;
-                    let bar_w = (total_w - pad * 2.0).max(0.0);
-                    if bar_w > 4.0 {
-                        let progress = (t.now() / t.duration).clamp(0.0, 1.0) as f32;
-                        let track = rect(pad, f.h - 4.5, bar_w, 2.0);
-                        let col = music_color(st);
-                        ui.p.fill(track, 1.0, c.track.alpha(if c.dark { 0.36 } else { 0.28 }));
-                        if progress > 0.0 {
-                            ui.p.fill(rect(track.x, track.y, (track.w * progress).max(2.0), track.h), 1.0, col.alpha(0.92));
-                        }
+                    let progress = (t.now() / t.duration).clamp(0.0, 1.0) as f32;
+                    let capsule = rect(0.0, 0.0, total_w, f.h);
+                    let (inset, angle, width) = (1.75, 0.62, 2.0);
+                    let col = music_color(st);
+                    ui.p.capsule_bottom(capsule, inset, angle, width, 1.0, c.track.alpha(if c.dark { 0.24 } else { 0.20 }));
+                    if progress > 0.0 {
+                        ui.p.capsule_bottom(capsule, inset, angle, width, progress, col.alpha(0.92));
                     }
                 }
             }
