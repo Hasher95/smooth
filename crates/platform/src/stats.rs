@@ -7,10 +7,12 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Disk {
@@ -18,6 +20,8 @@ pub struct Disk {
     pub label: String,
     pub free: u64,
     pub total: u64,
+    /// How much of the time the drive it is on was at work, 0–1.
+    pub busy: f32,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Stats {
@@ -288,6 +292,8 @@ fn aggregate_vram(items: &[(&str, i64)], luid_key: &str) -> u64 {
 pub struct Sampler {
     cpu: (u64, u64),
     net: Option<(u64, u64, Instant)>,
+    /// Idle time and clock of each drive, by its number.
+    drives: HashMap<u32, (i64, i64)>,
     per_process: HashMap<u32, u64>,
     process_total: u64,
     gpu: GpuSampler,
@@ -324,6 +330,8 @@ impl Sampler {
             (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
         }
         self.net = Some((rx, tx, now));
+        let mut disks = disks();
+        self.activity(&mut disks);
         Stats {
             cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 },
             gpu,
@@ -332,10 +340,22 @@ impl Sampler {
             vram_used,
             vram_total,
             gpu_name,
-            disks: disks(),
+            disks,
             down,
             up,
         }
+    }
+
+    /// Partitions of one drive share its activity, as in Task Manager.
+    fn activity(&mut self, disks: &mut [Disk]) {
+        let mut seen = HashMap::new();
+        for d in disks {
+            let Some(n) = drive(d.letter) else { continue };
+            let Some(now) = seen.get(&n).copied().or_else(|| drive_times(n)) else { continue };
+            seen.insert(n, now);
+            d.busy = self.drives.get(&n).map_or(0.0, |was| busy(*was, now));
+        }
+        self.drives = seen;
     }
 
     /// The hungriest programs, processes of one program added together.
@@ -404,22 +424,49 @@ fn traffic() -> (u64, u64) {
     }
 }
 
-pub fn disks() -> Vec<Disk> {
+/// The part of the time between two readings of (idle time, clock) that was not idle.
+fn busy(was: (i64, i64), now: (i64, i64)) -> f32 {
+    let (idle, time) = (now.0 - was.0, now.1 - was.1);
+    if time <= 0 {
+        return 0.0;
+    }
+    (1.0 - idle as f64 / time as f64).clamp(0.0, 1.0) as f32
+}
+/// Ask a drive something that needs no rights and does not wake it up.
+fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
+    unsafe {
+        let h = CreateFileW(&HSTRING::from(path), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
+        let (mut out, mut n) = (T::default(), 0u32);
+        let done = DeviceIoControl(h, code, None, 0, Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
+        let _ = CloseHandle(h);
+        done.ok().map(|_| out)
+    }
+}
+/// The number of the drive a letter is on. A volume over several drives has none.
+fn drive(letter: char) -> Option<u32> {
+    ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
+}
+fn drive_times(n: u32) -> Option<(i64, i64)> {
+    ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+}
+
+/// The letters of the disks that are built in, or behave like it.
+pub(crate) fn fixed() -> Vec<char> {
     const FIXED: u32 = 3;
     let mask = unsafe { GetLogicalDrives() };
-    (0..26u32)
-        .filter(|i| mask & (1 << i) != 0)
-        .filter_map(|i| unsafe {
-            let letter = (b'A' + i as u8) as char;
+    let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
+    letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
+}
+pub fn disks() -> Vec<Disk> {
+    fixed()
+        .into_iter()
+        .filter_map(|letter| unsafe {
             let root = HSTRING::from(format!("{letter}:\\"));
-            if GetDriveTypeW(&root) != FIXED {
-                return None;
-            }
             let (mut free, mut total) = (0u64, 0u64);
             GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
             let mut b = [0u16; 64];
             let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total })
+            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
         })
         .collect()
 }
@@ -427,7 +474,6 @@ pub fn disks() -> Vec<Disk> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn gpu_engine_aggregation_filters_luid_and_picks_busiest_engine() {
         let luid = "luid_0x00000000_0x00012486";
@@ -467,5 +513,16 @@ mod tests {
             ("luid_0x00000000_0x00012486_phys_2", -42),
         ];
         assert_eq!(aggregate_vram(&samples, luid), 2_500_000_000);
+    }
+
+    #[test]
+    fn activity_is_the_time_not_idle() {
+        assert_eq!(busy((0, 0), (75, 100)), 0.25);
+        assert_eq!(busy((50, 100), (50, 200)), 1.0);
+        // The two clocks are not read at the very same moment.
+        assert_eq!(busy((0, 0), (101, 100)), 0.0);
+        assert_eq!(busy((10, 100), (10, 100)), 0.0);
+        // After a drive was taken out and another has its number.
+        assert_eq!(busy((500, 900), (1, 2)), 0.0);
     }
 }

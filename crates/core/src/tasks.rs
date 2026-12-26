@@ -32,6 +32,18 @@ pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, Stri
     order.iter().filter(|id| !hidden.contains(id)).map(|id| Task { id: id.clone(), windows: windows.iter().filter(|w| w.1 == *id).map(|w| w.0).collect(), pinned: pins.contains(id) }).collect()
 }
 
+/// The window of an app to bring forward when one of its messages is clicked: the one in use, or else the
+/// one that was used last. `windows` are front to back.
+pub fn to_show(windows: &[isize], active: isize) -> Option<isize> {
+    windows.iter().find(|w| **w == active).or(windows.first()).copied()
+}
+
+/// What is left of `tasks` for a screen that shows only its own windows. `pins`: whether pinned apps stay without one.
+pub fn only(tasks: &[Task], pins: bool, here: impl Fn(isize) -> bool) -> Vec<Task> {
+    let own = tasks.iter().map(|t| Task { id: t.id.clone(), windows: t.windows.iter().copied().filter(|w| here(*w)).collect(), pinned: t.pinned });
+    own.filter(|t| !t.windows.is_empty() || pins && t.pinned).collect()
+}
+
 /// Pins first and in their order, then the rest as it was. For when the pins become known after the open windows.
 pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
@@ -73,6 +85,23 @@ pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize>
             own.len() > 2 && name.starts_with(own) && dir.len() > d.len() && dir.starts_with(&d)
         })
     })
+}
+
+/// Which task owns a media session? Each window supplies (task, app id, executable).
+/// Some players publish only a file name. Two browser profiles can share that file.
+pub fn media_owner<'a>(source: &str, windows: impl Iterator<Item = (&'a str, &'a str, &'a str)> + Clone) -> Option<&'a str> {
+    if source.is_empty() {
+        return None;
+    }
+    let same = |s: &str| source.eq_ignore_ascii_case(s);
+    let mut exact = windows.clone().filter_map(|(task, app, _)| (same(app) || same(task)).then_some(task));
+    if let Some(first) = exact.next() {
+        return exact.all(|id| id == first).then_some(first);
+    }
+    let file = source.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    let mut by_exe = windows.filter_map(|(task, _, exe)| (same(exe) || file && exe.rsplit('\\').next().is_some_and(same)).then_some(task));
+    let first = by_exe.next()?;
+    by_exe.all(|id| id == first).then_some(first)
 }
 
 /// Something pinned to the Windows taskbar.
@@ -128,6 +157,14 @@ mod tests {
         t.iter().map(|t| t.id.as_str()).collect()
     }
     #[test]
+    fn a_message_shows_the_window_in_use() {
+        assert_eq!(to_show(&[], 7), None);
+        assert_eq!(to_show(&[1, 2], 7), Some(1));
+        // Already in front: that one stays, instead of the next one coming or it being put away.
+        assert_eq!(to_show(&[1], 1), Some(1));
+        assert_eq!(to_show(&[1, 2], 2), Some(2));
+    }
+    #[test]
     fn pins_first_then_open_ones() {
         let mut o = vec![];
         let w = [(1, "x".to_string()), (2, "b".into()), (3, "y".into()), (4, "x".into())];
@@ -139,6 +176,16 @@ mod tests {
         let t = arrange(&mut o, &s(&["a", "c", "b"]), &w[..2], &[]);
         assert_eq!(ids(&t), "xacb");
         assert_eq!(ids(&arrange(&mut o, &s(&["a"]), &w, &s(&["x"]))), "aby");
+    }
+    #[test]
+    fn a_screen_with_only_its_own_windows() {
+        let w = [(1, "x".to_string()), (2, "b".into()), (3, "y".into()), (4, "x".into())];
+        let all = arrange(&mut vec![], &s(&["a", "b"]), &w, &[]);
+        let there = only(&all, false, |h| h == 3 || h == 4);
+        assert_eq!(ids(&there), "xy");
+        assert_eq!(there[0].windows, [4], "not the one on the other screen");
+        let main = only(&all, true, |h| h == 1);
+        assert_eq!((ids(&main).as_str(), main[1].windows.len()), ("abx", 0), "pins stay, without a mark");
     }
     #[test]
     fn a_helper_belongs_to_its_app() {
@@ -181,6 +228,18 @@ mod tests {
         pins_first(&mut o, &pins);
         assert_eq!(ids(&arrange(&mut o, &pins, &w, &[])), "abcx");
     }
+    #[test]
+    fn media_owner_needs_one_task_even_with_several_windows() {
+        let work = ("work.lnk", "Browser.Work", r"C:\Apps\Browser.exe");
+        let home = ("home.lnk", "Browser.Home", work.2);
+        let windows = [work, home, work];
+        assert_eq!(media_owner("browser.WORK", windows.into_iter()), Some("work.lnk"));
+        assert_eq!(media_owner("browser.exe", windows.into_iter()), None);
+        assert_eq!(media_owner(work.2, windows.into_iter()), None);
+        assert_eq!(media_owner("BROWSER.exe", [work, work].into_iter()), Some("work.lnk"));
+        assert_eq!(media_owner("", [("task", "", "")].into_iter()), None);
+    }
+
     #[test]
     fn whose_window() {
         let apps = [

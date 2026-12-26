@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
+    Players(Vec<os::media::Player>),
     Levels(os::audio::AudioFrame),
     Sound(os::audio::Sound),
     Net(os::net::Net),
@@ -284,10 +285,19 @@ pub fn files(link: &Link, query: String) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
-        let hits = os::files::search(&query, 8).unwrap_or_default();
-        // Something else was typed in the meantime.
-        if QUERY.load(SeqCst) == turn {
-            link.send(Msg::Files(query, hits));
+        const MAX: usize = 8;
+        // Something else may be typed in the meantime.
+        let current = || QUERY.load(SeqCst) == turn;
+        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
+        if current() {
+            link.send(Msg::Files(query.clone(), hits.clone()));
+        }
+        if hits.len() < MAX && current() {
+            let more = os::files::elsewhere(&query, MAX - hits.len());
+            if !more.is_empty() && current() {
+                hits.extend(more);
+                link.send(Msg::Files(query, hits));
+            }
         }
     });
 }
