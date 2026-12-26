@@ -346,7 +346,7 @@ fn agent(title: &str, phase: Phase) -> Agent {
 }
 
 fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32, close: bool) {
-    let (rings, step, drop, alpha) = if close { (8, 1.4, 2.5, if st.pal.dark { 0.014 } else { 0.005 }) } else { (14, 1.6, 5.0, if st.pal.dark { 0.018 } else { 0.007 }) };
+    let (rings, step, drop, alpha) = if close { (8, 1.4, 2.5, if st.pal.dark { 0.014 } else { 0.005 }) } else { (9, 1.4, 3.0, if st.pal.dark { 0.015 } else { 0.0055 }) };
     for i in (1..=rings).rev() {
         let g = i as f32 * step;
         p.fill(rect(r.x - g, r.y - g + drop, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(alpha));

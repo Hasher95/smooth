@@ -90,17 +90,18 @@ pub fn hidden() -> bool {
 }
 pub fn hide() {
     ask(|| {
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
-            return;
+        let fresh = !hidden();
+        if fresh {
+            let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32;
+            if smooth_core::store::write_atomic(&note(), state.to_string().as_bytes()).is_err() {
+                return;
+            }
         }
         RETURNED.store(false, SeqCst);
         // Out of sight first: that needs no answer.
         cover();
-        if state.is_some() {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
+        set_state(ABS_AUTOHIDE);
+        cover();
     });
 }
 /// Hide what Explorer has shown again.

@@ -83,6 +83,23 @@ pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
     }
 }
 
+/// Target cell in a 2D grid of item centres, with hysteresis so hovering near a border does not jitter.
+pub fn drop_grid_index(centres: &[(f32, f32)], from: usize, x: f32, y: f32) -> usize {
+    if centres.is_empty() || from >= centres.len() {
+        return from;
+    }
+    let d2 = |i: usize| {
+        let (cx, cy) = centres[i];
+        (x - cx).powi(2) + (y - cy).powi(2)
+    };
+    let best = (0..centres.len()).min_by(|&a, &b| d2(a).total_cmp(&d2(b))).unwrap_or(from);
+    if best != from && d2(best) < d2(from) * 0.85 {
+        best
+    } else {
+        from
+    }
+}
+
 /// Where a window of that size goes when it is dropped at a point: around it, but never over the
 /// edges of `work`, and no larger than that.
 pub fn land(size: (f32, f32), at: (f32, f32), work: Rect) -> Rect {
@@ -172,6 +189,23 @@ mod tests {
         let mut v = vec![1, 2, 3, 4];
         move_item(&mut v, 0, 2);
         assert_eq!(v, [2, 3, 1, 4]);
+    }
+    #[test]
+    fn grid_drop_handles_rows_diagonals_and_hysteresis() {
+        assert_eq!(drop_grid_index(&[], 0, 10.0, 10.0), 0);
+        let centres: Vec<(f32, f32)> = (0..3).flat_map(|row| (0..6).map(move |col| (col as f32 * 90.0 + 45.0, row as f32 * 90.0 + 45.0))).collect();
+        // Same cell stays put.
+        assert_eq!(drop_grid_index(&centres, 0, 48.0, 42.0), 0);
+        // Horizontal neighbor.
+        assert_eq!(drop_grid_index(&centres, 1, centres[3].0, centres[3].1), 3);
+        // Vertical row swap.
+        assert_eq!(drop_grid_index(&centres, 2, centres[14].0, centres[14].1), 14);
+        // Diagonal jump.
+        assert_eq!(drop_grid_index(&centres, 0, centres[17].0, centres[17].1), 17);
+        // Slightly past midpoint stays put due to hysteresis.
+        assert_eq!(drop_grid_index(&centres, 0, 91.0, 45.0), 0);
+        // Out of bounds returns `from`.
+        assert_eq!(drop_grid_index(&centres, 99, 45.0, 45.0), 99);
     }
     #[test]
     fn input_bounds_tightly_wraps_active_regions() {

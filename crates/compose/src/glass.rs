@@ -70,8 +70,8 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
-        let shadow = Shadow::new(gfx, reach, corner, (reach * 0.18).round(), strength)?;
+        let (reach, corner) = ((20.0 * scale).round(), (22.0 * scale).round());
+        let shadow = Shadow::new(gfx, reach, corner, (reach * 0.15).round(), strength * 0.72)?;
         let (close_reach, close_corner) = ((18.0 * scale).round(), (20.0 * scale).round());
         let close = Shadow::new(gfx, close_reach, close_corner, (close_reach * 0.14).round(), strength * 0.68)?;
         Ok(GlassStyle { backdrop, shadow, close })
@@ -267,7 +267,7 @@ impl Glass {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow.reach * 0.6))?.CreateBrush()?;
+                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow.reach))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
@@ -752,9 +752,9 @@ mod tests {
 
     #[test]
     fn close_shadow_is_tighter_and_softer_than_panel_shadow() {
-        let (p_reach, p_corner) = (34.0f32, 22.0f32);
+        let (p_reach, p_corner) = (20.0f32, 22.0f32);
         let p_n = ((p_reach + p_corner) * 2.0) as u32 + 2;
-        let panel = shadow_pixels(p_n, p_reach, p_corner, 1.0);
+        let panel = shadow_pixels(p_n, p_reach, p_corner, 0.72);
 
         let (c_reach, c_corner) = (18.0f32, 20.0f32);
         let c_n = ((c_reach + c_corner) * 2.0) as u32 + 2;

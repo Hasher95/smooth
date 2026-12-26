@@ -38,6 +38,8 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// A pinned app being reordered in the Start menu grid.
+    StartPin(String),
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -128,6 +130,18 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
+                    (Slot::Bar(Island::Pill), Some(key)) if far > APP_DRAG && self.panel() == Some(&What::Start) && self.st.draft(Field::Search).trim().is_empty() => {
+                        let place = *place;
+                        self.hide_tip();
+                        self.feel(n, Slot::Bar(Island::Pill), place, None);
+                        if self.st.cfg.bar.start_pins.is_none() {
+                            self.st.cfg.bar.start_pins = Some(crate::views::start::pinned(&self.st));
+                        }
+                        self.st.start_held = Some(key.clone());
+                        self.grab = Grab::StartPin(key);
+                        self.dirty |= topic::VIEW;
+                        self.drag_start_pin(n, x, y);
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
                         let i = *i;
                         let place = *place;
@@ -162,6 +176,7 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
+            Grab::StartPin(..) => self.drag_start_pin(n, x, y),
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
@@ -475,6 +490,7 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::StartPin(..) => self.drop_start_pin(),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -503,6 +519,7 @@ impl App {
                     self.drop_app(n, &id);
                 }
             }
+            Grab::StartPin(..) => self.drop_start_pin(),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -587,6 +604,65 @@ impl App {
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
         }
+    }
+    fn drag_start_pin(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::StartPin(id) = &self.grab else { return };
+        let id = id.clone();
+        let icon_key = self.st.cfg.bar.icons.get(&id).cloned().unwrap_or_else(|| id.clone());
+        if let Some(bmp) = self.st.icon(&icon_key) {
+            for s in &mut self.screens {
+                let _ = s.hold(self.motion, &bmp, (44.0, 44.0), self.last, 0.0);
+            }
+        }
+        let scroll_by = self.screens[n].surface(Slot::Bar(Island::Pill)).and_then(|s| {
+            if y < s.rect.y + 84.0 {
+                Some(-18.0)
+            } else if y > s.rect.bottom() - 72.0 {
+                Some(18.0)
+            } else {
+                None
+            }
+        });
+        if let Some(by) = scroll_by {
+            let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Pill), |cx, s| {
+                let what = s.what.clone();
+                s.page.scroll(cx, &what, by)
+            });
+        }
+        let Some(s) = self.screens[n].surface(Slot::Bar(Island::Pill)) else { return };
+        let centres: Vec<(String, (f32, f32))> = s
+            .page
+            .order()
+            .into_iter()
+            .filter_map(|p| {
+                if !matches!(p, Place::Body(_)) {
+                    return None;
+                }
+                let drag = s.page.spot(p)?.drag.clone()?;
+                let r = s.page.place(p)?;
+                Some((drag, (r.cx() + s.rect.x, r.cy() + s.rect.y)))
+            })
+            .collect();
+        let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
+        let pts: Vec<(f32, f32)> = centres.iter().map(|c| c.1).collect();
+        let to = smooth_core::layout::drop_grid_index(&pts, from, x, y);
+        if to != from {
+            if let Some(pins) = self.st.cfg.bar.start_pins.as_mut() {
+                move_item(pins, from, to);
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+        }
+    }
+    fn drop_start_pin(&mut self) {
+        self.st.start_held = None;
+        for s in &mut self.screens {
+            s.let_go(self.motion, true);
+        }
+        let pins = self.st.cfg.bar.start_pins.clone();
+        if let Some(pins) = pins {
+            self.set(move |c| c.bar.start_pins = Some(pins.clone()));
+        }
+        self.dirty |= topic::APPS | topic::VIEW;
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));

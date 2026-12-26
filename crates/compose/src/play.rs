@@ -109,9 +109,9 @@ fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) ->
     l.paint(w / k, h / k, k, draw)?;
     let shadow = c.CreateDropShadow()?;
     shadow.SetMask(l.brush())?;
-    shadow.SetBlurRadius(26.0 * k)?;
-    shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * k, Z: 0.0 })?;
-    shadow.SetOpacity(0.45)?;
+    shadow.SetBlurRadius(16.0 * k)?;
+    shadow.SetOffset(Vector3 { X: 0.0, Y: 4.0 * k, Z: 0.0 })?;
+    shadow.SetOpacity(0.32)?;
     l.visual.SetShadow(&shadow)?;
     let v = c.CreateContainerVisual()?;
     v.Children()?.InsertAtTop(&l.visual)?;

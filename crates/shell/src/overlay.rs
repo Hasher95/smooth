@@ -163,6 +163,7 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    intro_pending: bool,
     hide_at: Option<Instant>,
 }
 
@@ -222,6 +223,7 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            intro_pending: true,
             hide_at: None,
         };
         win::visible(show, true);
@@ -370,7 +372,12 @@ impl Overlay {
         }
 
         if first {
-            self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            if self.intro_pending && !motion.reduced {
+                // Keep carriers stowed until `intro()` fires after frame 0 commits.
+            } else {
+                self.intro_pending = false;
+                self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            }
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 
@@ -689,8 +696,45 @@ impl Overlay {
         longest + motion.popover()
     }
 
+    /// Sleek modern entrance wave when Smooth first starts.
+    pub fn intro(&mut self, st: &State, motion: Motion) {
+        if !std::mem::replace(&mut self.intro_pending, false) || self.side == Side::Gone {
+            return;
+        }
+        if motion.reduced {
+            self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            return;
+        }
+        let cx_p = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let mid = self.ctx.w / 2.0;
+        let bottom = st.cfg.bar.edge == Edge::Bottom;
+        let dy = if bottom { 44.0 } else { -44.0 } * self.scale;
+        let _ = self.touch.at(mid * self.scale, if bottom { self.m.h as f32 } else { 0.0 }, Duration::from_millis(520));
+        let base_spring = if motion.style == smooth_motion::Style::Calm { smooth_motion::Spring::new(13.0, 1.0) } else { smooth_motion::Spring::new(15.5, 0.86) };
+        let speed_k = match motion.speed {
+            smooth_motion::Speed::Relaxed => 0.82,
+            smooth_motion::Speed::Normal => 1.0,
+            smooth_motion::Speed::Snappy => 1.24,
+        };
+        let spring = Some(smooth_motion::Spring::new(base_spring.omega * speed_k, base_spring.zeta));
+        for (i, s) in &self.bar {
+            if !self.side.shows(*i) {
+                continue;
+            }
+            let Some((_, c)) = self.carriers.iter().find(|c| c.0 == *i) else { continue };
+            let far = (s.rect.x - mid).max(mid - s.rect.right()).max(0.0);
+            let pull = ((mid - s.rect.cx()) * 0.14).clamp(-90.0, 90.0) * self.scale;
+            let after = Duration::from_millis(((far * 0.16).min(95.0)) as u64);
+            if *i == Island::Apps {
+                let _ = s.page.emerge(&cx_p, mid - s.rect.x, after);
+            }
+            let _ = c.enter(Away { x: pull, y: dy, scale: 0.86 }, spring, after, Duration::from_millis(260));
+        }
+    }
+
     /// Step aside, or come back. `from`: where along the bar the pointer is, if it is on this screen.
     pub fn step_aside(&mut self, st: &State, motion: Motion, side: Side, from: Option<f32>) {
+        self.intro_pending = false;
         let was = std::mem::replace(&mut self.side, side);
         if was == side {
             return;

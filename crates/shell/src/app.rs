@@ -80,6 +80,8 @@ pub enum Tick {
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+    /// Staggered smooth entrance right after startup.
+    Intro,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -315,6 +317,9 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
+        if !a.motion.reduced {
+            a.after(Tick::Intro, 140);
+        }
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
@@ -660,6 +665,11 @@ impl App {
                 }
             }
             Tick::TrayClick => self.tray_click = None,
+            Tick::Intro => {
+                for s in &mut self.screens {
+                    s.intro(&self.st, self.motion);
+                }
+            }
         }
     }
 
@@ -1211,7 +1221,7 @@ impl App {
             taskbar::hide();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
-            taskbar::finish(Duration::from_millis(300));
+            taskbar::finish(Duration::from_millis(80));
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
@@ -1585,6 +1595,11 @@ impl App {
         self.commit_field();
         self.set_field(None);
         self.forget_password();
+        if self.st.start_held.take().is_some() {
+            for s in &mut self.screens {
+                s.let_go(self.motion, false);
+            }
+        }
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
         }
