@@ -43,9 +43,9 @@ fn create_task(path: &Path) -> bool {
     let escaped = path.to_string_lossy().replace('\'', "''");
     let script = format!(
         "$a = New-ScheduledTaskAction -Execute '{escaped}'; \
-         $t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
+         $t = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; \
          $t.Delay = 'PT2S'; \
-         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
+         $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
          Register-ScheduledTask -TaskName '{TASK}' -Action $a -Trigger $t -Settings $s -Force | Out-Null"
     );
     Command::new("powershell.exe")
