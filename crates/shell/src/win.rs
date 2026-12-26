@@ -20,7 +20,7 @@ pub enum Button {
     Middle,
 }
 
-/// What happened, in the order it happened. The first number is the window, points are its pixels.
+/// What happened, in the order it happened. The first number is the window, points are desktop pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
     Move(isize, i32, i32),
@@ -117,6 +117,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     unsafe {
         let me = id(h);
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
+        let screen = |x: i32, y: i32| {
+            let mut p = POINT { x, y };
+            let _ = ClientToScreen(h, &mut p);
+            (p.x, p.y)
+        };
         let [shell, explorer, call] = IDS.get();
         match m {
             WM_MOUSEMOVE => {
@@ -124,24 +129,41 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut t);
                 }
-                push(Ev::Move(me, x, y));
+                let (sx, sy) = screen(x, y);
+                push(Ev::Move(me, sx, sy));
             }
             // WM_MOUSELEAVE
             0x02A3 => {
                 WATCHED.set(0);
                 push(Ev::Leave(me));
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => push(Ev::Press(me, Button::Left, x, y)),
-            WM_RBUTTONDOWN => push(Ev::Press(me, Button::Right, x, y)),
-            WM_MBUTTONDOWN => push(Ev::Press(me, Button::Middle, x, y)),
-            WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
-            WM_RBUTTONUP => push(Ev::Release(me, Button::Right, x, y)),
-            WM_MBUTTONUP => push(Ev::Release(me, Button::Middle, x, y)),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Press(me, Button::Left, sx, sy));
+            }
+            WM_RBUTTONDOWN => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Press(me, Button::Right, sx, sy));
+            }
+            WM_MBUTTONDOWN => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Press(me, Button::Middle, sx, sy));
+            }
+            WM_LBUTTONUP => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Release(me, Button::Left, sx, sy));
+            }
+            WM_RBUTTONUP => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Release(me, Button::Right, sx, sy));
+            }
+            WM_MBUTTONUP => {
+                let (sx, sy) = screen(x, y);
+                push(Ev::Release(me, Button::Middle, sx, sy));
+            }
             WM_CAPTURECHANGED => push(Ev::Lost),
             WM_MOUSEWHEEL => {
-                let mut p = POINT { x, y };
-                let _ = ScreenToClient(h, &mut p);
-                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
+                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, x, y));
             }
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
@@ -251,15 +273,16 @@ pub fn host() -> Result<isize> {
     }
 }
 
-/// A pair of windows covering one screen: one that shows things and lets every click through,
-/// and one that is invisible and takes the clicks, but only where something is shown.
+/// A pair of windows for one screen: one covering it that shows things and lets every click through,
+/// and one invisible window sized tightly to its active region so fullscreen detectors (such as live
+/// wallpaper engines and Windows itself) do not mistake a focused panel for a fullscreen app.
 pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
         let common = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         let show = CreateWindowExW(common | WS_EX_TRANSPARENT | WS_EX_LAYERED, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
         let _ = SetLayeredWindowAttributes(show, COLORREF(0), 255, LWA_ALPHA);
-        let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
+        let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
         for h in [show, input] {
             let on = BOOL(1);
@@ -271,12 +294,19 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         Ok((id(show), id(input)))
     }
 }
+/// Move and resize a window without activating or redrawing it.
+pub fn place(h: isize, x: i32, y: i32, w: i32, h_px: i32) {
+    unsafe {
+        let _ = SetWindowPos(hwnd(h), None, x, y, w, h_px, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOOWNERZORDER);
+    }
+}
 /// Let the window take clicks in these rounded boxes (`left, top, right, bottom, radius`) only.
-pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
+pub fn region(input: isize, origin: (i32, i32), boxes: &[(i32, i32, i32, i32, i32)]) {
+    let (ox, oy) = origin;
     unsafe {
         let all = CreateRectRgn(0, 0, 0, 0);
         for (l, t, r, b, q) in boxes {
-            let one = CreateRoundRectRgn(*l, *t, *r + 1, *b + 1, *q * 2, *q * 2);
+            let one = CreateRoundRectRgn(*l - ox, *t - oy, *r - ox + 1, *b - oy + 1, *q * 2, *q * 2);
             CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
