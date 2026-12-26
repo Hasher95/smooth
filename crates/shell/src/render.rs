@@ -202,6 +202,35 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "sound" => What::Quick(Quick::Sound),
         "power" => What::Quick(Quick::Power),
         "weather" => What::Weather,
+        "widget-ai-brands" | "bar-ai-brands" | "bar-ai-brands-nums" => {
+            let utc = os::util::now();
+            let win = |used, left, length| Window { label: String::new(), used, resets_at: if left > 0 { utc + left } else { 0 }, length };
+            st.accounts = vec![
+                Plan {
+                    id: "ag#gemini".into(),
+                    name: "Antigravity · Gemini".into(),
+                    maker: "Antigravity · Gemini".into(),
+                    windows: vec![win(5.0, 16320, 18000), win(2.0, 6 * 86400 + 17 * 3600, 7 * 86400)],
+                    seen: utc,
+                    spare: 0,
+                },
+                Plan {
+                    id: "ag#claude".into(),
+                    name: "Antigravity · Claude & GPT".into(),
+                    maker: "Antigravity · Claude & GPT".into(),
+                    windows: vec![win(18.0, 0, 18000), win(0.0, 0, 7 * 86400)],
+                    seen: utc,
+                    spare: 0,
+                },
+            ];
+            if name == "widget-ai-brands" {
+                What::Widget(Island::Ai)
+            } else {
+                st.cfg.ai.detail = if name == "bar-ai-brands-nums" { smooth_core::config::Detail::Numbers } else { smooth_core::config::Detail::Rings };
+                st.cfg.bar.order = vec![Island::Ai];
+                What::Island(Island::Ai)
+            }
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),

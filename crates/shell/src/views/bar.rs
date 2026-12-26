@@ -4,7 +4,7 @@ use crate::ui::*;
 use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
-use smooth_core::color::{Color, Palette};
+use smooth_core::color::{rgb, Color, Palette};
 use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
@@ -143,6 +143,24 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
 }
 
 /// The AI accounts on the bar, each with the limit that stands for it.
+pub fn ai_brand_color(brand: smooth_core::usage::Brand, dark: bool) -> Color {
+    match brand {
+        smooth_core::usage::Brand::Gemini if dark => rgb(0x4E93FF),
+        smooth_core::usage::Brand::Gemini => rgb(0x2B72E8),
+        smooth_core::usage::Brand::Anthropic if dark => rgb(0xE68159),
+        smooth_core::usage::Brand::Anthropic => rgb(0xD46840),
+    }
+}
+
+fn ai_ring_colors(p: &smooth_core::usage::Plan, v: f32, c: &Palette, quiet: bool) -> (Color, Color) {
+    if let Some(brand) = p.brand() {
+        let col = ai_brand_color(brand, c.dark);
+        (col, col.alpha(if c.dark { 0.24 } else { 0.20 }))
+    } else {
+        (if quiet && v <= 0.8 { c.dim } else { load_color(c, v) }, load_track(c, v))
+    }
+}
+
 fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
     let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
     st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
@@ -386,9 +404,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
+                    for (i, (p, w)) in on_bar(st).take(3).enumerate() {
                         let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+                        let (col, track) = ai_ring_colors(p, v, &c, true);
+                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), col, track);
                     }
                 });
                 f.x += (f.h - 24.0) / 2.0;
@@ -397,9 +416,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             for (p, w) in on_bar(st) {
                 let v = w.used / 100.0;
                 let shown = cfg.shown(v);
+                let (col, track) = ai_ring_colors(p, v, &c, false);
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
+                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, col, track));
                 f.gap(7.0);
                 if cfg.detail == Detail::Names {
                     f.text(&p.name, 12.5, 400, c.dim);

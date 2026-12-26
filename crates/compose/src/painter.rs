@@ -1,7 +1,7 @@
 //! A small vocabulary for drawing interface: rounded boxes, text, icons, rings, charts.
 //! All coordinates are device-independent pixels.
 use crate::gfx::Gfx;
-use smooth_shapes::color::Color;
+use smooth_shapes::color::{rgb, Color};
 use smooth_shapes::{rect, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -295,6 +295,58 @@ impl<'a> Painter<'a> {
     pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, value: f32, col: Color, track: Color) {
         self.arc(x, y, radius, width, 0.0, 1.0, track);
         self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
+    }
+    /// Crisp vector Google Gemini four-point sparkle logo filled with Gemini blue.
+    pub fn gemini_logo(&self, a: Rect) {
+        if a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let side = a.w.min(a.h) * 0.92;
+        let (cx, cy, r) = (a.cx(), a.cy(), side / 2.0);
+        let k = r * 0.4477;
+        let g = self.path(|s| unsafe {
+            s.BeginFigure(v2(cx, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(cx, cy - k), point2: v2(cx + k, cy), point3: v2(cx + r, cy) });
+            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(cx + k, cy), point2: v2(cx, cy + k), point3: v2(cx, cy + r) });
+            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(cx, cy + k), point2: v2(cx - k, cy), point3: v2(cx - r, cy) });
+            s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: v2(cx - k, cy), point2: v2(cx, cy - k), point3: v2(cx, cy - r) });
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        let stops = [(0.0, rgb(0x1BA1E3)), (0.52, rgb(0x4285F4)), (1.0, rgb(0x6E7BF2))];
+        if let (Some(g), Some(b)) = (g, self.gradient(&stops, (cx - r, cy - r), (cx + r, cy + r))) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
+    /// Crisp vector Anthropic `A\` monogram inside a terracotta-orange rounded-square badge.
+    pub fn anthropic_logo(&self, a: Rect) {
+        if a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let side = a.w.min(a.h);
+        let box_r = a.center(side, side);
+        self.fill_gradient(box_r, side * 0.25, &[(0.0, rgb(0xE28462)), (1.0, rgb(0xCE6846))], false);
+        let inner = box_r.inset(side * 0.14, side * 0.14);
+        let p = |u: f32, v: f32| v2(inner.x + inner.w * u / 24.0, inner.y + inner.h * v / 24.0);
+        let poly = |s: &ID2D1GeometrySink, pts: &[(f32, f32)]| unsafe {
+            let Some(&(x0, y0)) = pts.first() else { return };
+            s.BeginFigure(p(x0, y0), D2D1_FIGURE_BEGIN_FILLED);
+            for &(u, v) in &pts[1..] {
+                s.AddLine(p(u, v));
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        };
+        let g = self.path(|s| unsafe {
+            s.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            // Outer `A` contour.
+            poly(s, &[(7.3, 4.5), (10.2, 4.5), (16.0, 19.5), (13.0, 19.5), (11.8, 16.4), (5.7, 16.4), (4.5, 19.5), (1.5, 19.5)]);
+            // Inner triangle counter of `A`.
+            poly(s, &[(8.75, 8.2), (6.65, 13.7), (10.85, 13.7)]);
+            // Parallel slanted right stroke `\`.
+            poly(s, &[(13.8, 4.5), (16.7, 4.5), (22.5, 19.5), (19.6, 19.5)]);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(Color::WHITE)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
     }
     /// Tapered progress slice hugging the bottom of capsule `a` whose flat top edge meets the
     /// rising left and right corner arcs at two sharp points (no blunt rounded ends).

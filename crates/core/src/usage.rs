@@ -14,6 +14,24 @@ pub struct Window {
     pub length: i64,
 }
 
+/// Recognised AI provider brand for icons and quota ring colours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brand {
+    Gemini,
+    Anthropic,
+}
+
+fn brand_of(s: &str) -> Option<Brand> {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("gemini") {
+        Some(Brand::Gemini)
+    } else if lower.contains("claude") || lower.contains("anthropic") {
+        Some(Brand::Anthropic)
+    } else {
+        None
+    }
+}
+
 /// One account somewhere.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
@@ -71,6 +89,10 @@ impl Window {
 }
 
 impl Plan {
+    /// The recognised AI provider brand, if the account name or maker identifies one.
+    pub fn brand(&self) -> Option<Brand> {
+        brand_of(&self.name).or_else(|| brand_of(&self.maker))
+    }
     /// The one number that stands for the whole plan.
     pub fn main(&self, which: Number, now: i64) -> Option<Window> {
         // A limit on everything says more than one on a single model.
@@ -323,5 +345,15 @@ mod tests {
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
+    }
+    #[test]
+    fn brand_matches_gemini_and_anthropic_plans() {
+        let p = |name: &str, maker: &str| Plan { name: name.into(), maker: maker.into(), ..Default::default() };
+        assert_eq!(p("Antigravity · Gemini", "Antigravity · Gemini").brand(), Some(Brand::Gemini));
+        assert_eq!(p("Antigravity · Claude & GPT", "Antigravity · Claude & GPT").brand(), Some(Brand::Anthropic));
+        assert_eq!(p("Claude", "Claude").brand(), Some(Brand::Anthropic));
+        assert_eq!(p("Gemini", "Google").brand(), Some(Brand::Gemini));
+        assert_eq!(p("Work", "Anthropic").brand(), Some(Brand::Anthropic));
+        assert_eq!(p("Codex", "Codex").brand(), None);
     }
 }
