@@ -27,10 +27,6 @@ impl Effect {
         // Deviation, optimisation (balanced), border (hard: no transparent edge creeping in).
         Effect { id: CLSID_D2D1GaussianBlur, values: vec![Value::F32(sigma), Value::U32(1), Value::U32(1)], source }.into()
     }
-    /// Smooth high-quality Gaussian blur (`D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY = 2`, hard border).
-    pub fn blur_quality(source: IGraphicsEffectSource, sigma: f32) -> IGraphicsEffect {
-        Effect { id: CLSID_D2D1GaussianBlur, values: vec![Value::F32(sigma), Value::U32(2), Value::U32(1)], source }.into()
-    }
 }
 
 impl IGraphicsEffect_Impl for Effect_Impl {

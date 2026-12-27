@@ -40,7 +40,8 @@ pub enum Grab {
     App(String, isize),
     /// A pinned app being reordered in the Start menu grid.
     StartPin(String),
-    Island(Island),
+    /// An island being dragged along the bar, and the horizontal grip offset from its center.
+    Island(Island, f32),
     /// A window hanging on the pointer by its picture.
     Window,
 }
@@ -152,14 +153,15 @@ impl App {
                         self.dirty |= topic::VIEW;
                         self.drag_start_pin(n, x, y);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
+                    (Slot::Bar(i), None) if far > ISLAND_DRAG && can_drag_island(self.shown.panel.is_some(), self.screens[n].side, self.screens[n].bar.len()) => {
                         let i = *i;
                         let place = *place;
+                        let grip_dx = self.screens[n].island(i).map_or(0.0, |r| px - r.cx());
                         self.hide_tip();
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
-                        self.grab = Grab::Island(i);
-                        self.drag_island(n, i, x);
+                        self.grab = Grab::Island(i, grip_dx);
+                        self.drag_island(n, i, x, grip_dx);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
@@ -187,9 +189,9 @@ impl App {
             }
             Grab::App(..) => self.drag_app(n, x),
             Grab::StartPin(..) => self.drag_start_pin(n, x, y),
-            Grab::Island(i) => {
-                let i = *i;
-                self.drag_island(n, i, x);
+            Grab::Island(i, grip_dx) => {
+                let (i, grip_dx) = (*i, *grip_dx);
+                self.drag_island(n, i, x, grip_dx);
             }
             Grab::Window => {}
         }
@@ -689,15 +691,12 @@ impl App {
         }
         self.dirty |= topic::APPS | topic::VIEW;
     }
-    fn drag_island(&mut self, n: usize, i: Island, x: f32) {
-        self.shown.held = Some((i, x));
+    fn drag_island(&mut self, n: usize, i: Island, x: f32, grip_dx: f32) {
+        let cx = x - grip_dx;
+        self.shown.held = Some((i, cx));
         self.dirty |= topic::VIEW;
-        // The first island to the right of the pointer comes after it.
-        let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
-        let mut order = self.st.cfg.bar.order.clone();
-        order.retain(|o| *o != i);
-        let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
-        order.insert(at, i);
+        let rects: Vec<(Island, Rect)> = self.screens[n].bar.iter().map(|b| (b.0, b.1.rect)).collect();
+        let order = reorder_island(&self.st.cfg.bar.order, &rects, i, cx);
         if order != self.st.cfg.bar.order {
             self.set(|c| c.bar.order = order);
         }
@@ -1447,9 +1446,48 @@ fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     }
 }
 
+fn can_drag_island(panel_open: bool, side: Side, bar_len: usize) -> bool {
+    !panel_open && side == Side::Here && bar_len > 1
+}
+
+fn reorder_island(current: &[Island], shown: &[(Island, Rect)], dragged: Island, cx: f32) -> Vec<Island> {
+    // The first visible island whose center lies to the right of the dragged center comes after it.
+    let next = shown.iter().filter(|(k, r)| *k != dragged && r.cx() > cx).min_by(|a, b| a.1.x.total_cmp(&b.1.x)).map(|(k, _)| *k);
+    let mut order = current.to_vec();
+    order.retain(|o| *o != dragged);
+    let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
+    order.insert(at, dragged);
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pill_can_be_reordered_like_other_islands() {
+        assert!(can_drag_island(false, Side::Here, 4));
+        assert!(!can_drag_island(true, Side::Here, 4));
+        assert!(!can_drag_island(false, Side::Pill, 4));
+        assert!(!can_drag_island(false, Side::Here, 1));
+
+        let order = vec![Island::Tray, Island::Status, Island::Pill, Island::Apps, Island::Ai];
+        let shown = vec![
+            (Island::Status, rect(100.0, 0.0, 100.0, 40.0)),
+            (Island::Pill, rect(210.0, 0.0, 180.0, 46.0)),
+            (Island::Apps, rect(400.0, 0.0, 200.0, 40.0)),
+            (Island::Ai, rect(610.0, 0.0, 80.0, 40.0)),
+        ];
+        // Drag Pill to the far left (keeps hidden Tray intact).
+        let left = reorder_island(&order, &shown, Island::Pill, 50.0);
+        assert_eq!(left, vec![Island::Tray, Island::Pill, Island::Status, Island::Apps, Island::Ai]);
+        // Drag Pill between Apps and Ai.
+        let mid = reorder_island(&order, &shown, Island::Pill, 550.0);
+        assert_eq!(mid, vec![Island::Tray, Island::Status, Island::Apps, Island::Pill, Island::Ai]);
+        // Drag Pill to the far right.
+        let right = reorder_island(&order, &shown, Island::Pill, 800.0);
+        assert_eq!(right, vec![Island::Tray, Island::Status, Island::Apps, Island::Ai, Island::Pill]);
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {

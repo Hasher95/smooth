@@ -29,7 +29,7 @@ fn glass_look(st: &State) -> GlassLook {
         GlassFinish::Frosted => Finish::Frosted,
         GlassFinish::Classic => Finish::Classic,
     };
-    GlassLook { finish, blur: st.cfg.look.blur }
+    GlassLook { finish, blur: st.cfg.look.blur, tint: st.cfg.look.tint }
 }
 
 /// Something open on a screen.
