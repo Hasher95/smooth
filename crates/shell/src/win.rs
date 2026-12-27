@@ -10,6 +10,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -20,6 +21,15 @@ pub enum Button {
     Middle,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ime {
+    /// Text being composed inline, with the caret offset in characters.
+    Preedit(String, usize),
+    /// Final composed text to insert into the active field.
+    Commit(String),
+    /// The input method finished or cancelled composition.
+    End,
+}
 /// What happened, in the order it happened. The first number is the window, points are desktop pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
@@ -32,6 +42,7 @@ pub enum Ev {
     Wheel(isize, i32, i32, i32),
     Key(u16),
     Char(char),
+    Ime(Ime),
     Active(isize, bool),
     /// The shell hook: code and window.
     Shell(u32, isize),
@@ -44,6 +55,8 @@ pub enum Ev {
     Visible(bool),
     Power,
     Explorer,
+    /// Explorer reported that appbar positions changed (`ABN_POSCHANGED`).
+    Strip,
     /// The session ends; keep what must be kept.
     Ending,
     /// Another instance was started with this request.
@@ -173,13 +186,43 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                push(Ev::Key(w.0 as u16));
+                // Keys consumed by an input method arrive as VK_PROCESSKEY; do not fire shell shortcuts for them.
+                if w.0 as u16 != VK_PROCESSKEY.0 {
+                    push(Ev::Key(w.0 as u16));
+                }
                 // Alt+F4 must reach nobody, F10 must not open a menu.
                 if m == WM_KEYDOWN {
                     return LRESULT(0);
                 }
             }
             WM_SYSCOMMAND | WM_CLOSE => return LRESULT(0),
+            WM_IME_SETCONTEXT => {
+                // We draw the composition string inline; keep only the candidate list window.
+                let flags = l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+                return DefWindowProcW(h, m, w, LPARAM(flags));
+            }
+            WM_IME_STARTCOMPOSITION => {}
+            WM_IME_COMPOSITION => {
+                let flags = l.0 as u32;
+                let c = ImmGetContext(h);
+                if !c.is_invalid() {
+                    if flags & GCS_RESULTSTR.0 != 0 {
+                        if let Some(s) = ime_string(c, GCS_RESULTSTR) {
+                            push(Ev::Ime(Ime::Commit(s)));
+                        }
+                    }
+                    if flags & GCS_COMPSTR.0 != 0 {
+                        if let Some(s) = ime_string(c, GCS_COMPSTR) {
+                            let cur = ime_cursor(c, &s);
+                            push(Ev::Ime(Ime::Preedit(s, cur)));
+                        }
+                    } else if flags == 0 {
+                        push(Ev::Ime(Ime::Preedit(String::new(), 0)));
+                    }
+                    let _ = ImmReleaseContext(h, c);
+                }
+            }
+            WM_IME_ENDCOMPOSITION => push(Ev::Ime(Ime::End)),
             WM_CHAR => {
                 let u = w.0 as u16;
                 if (0xD800..0xDC00).contains(&u) {
@@ -226,7 +269,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 return DefWindowProcW(h, m, w, l);
             }
-            // ABN_FULLSCREENAPP and friends: look at the windows again.
+            // ABN_POSCHANGED (1): Explorer recalculated the work area; check our strip.
+            // ABN_FULLSCREENAPP (2) and friends: look at the windows again.
+            STRIP if w.0 == 1 => push(Ev::Strip),
             STRIP => push(Ev::Shell(4, 0)),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
@@ -273,9 +318,9 @@ pub fn host() -> Result<isize> {
     }
 }
 
-/// A pair of windows for one screen: one covering it that shows things and lets every click
-/// through, and one invisible window sized tightly to its active region so fullscreen detectors
-/// (such as Wallpaper Engine and Windows itself) do not mistake a focused panel for a fullscreen app.
+/// A pair of windows for one screen: one covering it that shows things and lets every click through,
+/// and one invisible window sized tightly to its active region so fullscreen detectors (such as live
+/// wallpaper engines and Windows itself) do not mistake a focused panel for a fullscreen app.
 pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
     unsafe {
         let hi = GetModuleHandleW(None)?;
@@ -285,6 +330,9 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
         for h in [show, input] {
+            // They cover the whole screen, but are not a program in full screen. Without this mark Windows takes them for one,
+            // turns on "do not disturb" by itself, and notifications arrive without a sound.
+            let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
             let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
@@ -350,26 +398,84 @@ pub fn capture(h: Option<isize>) {
         }
     }
 }
+pub fn cursor_confined() -> bool {
+    unsafe {
+        let mut r = RECT::default();
+        GetClipCursor(&mut r).is_ok() && (r.right - r.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) || r.bottom - r.top < GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    }
+}
+pub fn release_cursor() {
+    unsafe {
+        let _ = ClipCursor(None);
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
+}
 /// Take the keyboard.
 pub fn focus(h: isize) {
     unsafe {
-        smooth_platform::util::earn_foreground();
-        let _ = SetForegroundWindow(hwnd(h));
+        smooth_platform::util::foreground(hwnd(h));
         let _ = SetFocus(Some(hwnd(h)));
     }
 }
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }
-/// Tell the input method where the caret is, so its window opens next to it.
+unsafe fn ime_string(c: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
+    unsafe {
+        let bytes = ImmGetCompositionStringW(c, kind, None, 0);
+        if bytes < 0 {
+            return None;
+        }
+        if bytes == 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; bytes as usize / 2];
+        let got = ImmGetCompositionStringW(c, kind, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
+        if got < 0 {
+            return None;
+        }
+        buf.truncate(got as usize / 2);
+        Some(String::from_utf16_lossy(&buf))
+    }
+}
+fn utf16_to_char_offset(s: &str, utf16_pos: usize) -> usize {
+    let mut units = 0;
+    for (i, ch) in s.chars().enumerate() {
+        if units >= utf16_pos {
+            return i;
+        }
+        units += ch.len_utf16();
+    }
+    s.chars().count()
+}
+unsafe fn ime_cursor(c: HIMC, text: &str) -> usize {
+    let pos = unsafe { ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0) };
+    if pos <= 0 {
+        0
+    } else {
+        utf16_to_char_offset(text, pos as usize)
+    }
+}
+/// Tell the input method where the caret is, so its candidate window opens next to it.
 pub fn caret(h: isize, x: i32, y: i32, height: i32) {
-    use windows::Win32::UI::Input::Ime::*;
     unsafe {
         let c = ImmGetContext(hwnd(h));
         if !c.is_invalid() {
             let p = POINT { x, y };
             let _ = ImmSetCompositionWindow(c, &COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: p, rcArea: Default::default() });
-            let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: p, rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + height } });
+            let _ = ImmSetCandidateWindow(c, &CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_EXCLUDE, ptCurrentPos: p, rcArea: RECT { left: x, top: y, right: x + 1, bottom: y + height + 3 } });
+            let _ = ImmReleaseContext(hwnd(h), c);
+        }
+    }
+}
+/// Cancel any active input-method composition on this window.
+pub fn cancel_ime(h: isize) {
+    unsafe {
+        let c = ImmGetContext(hwnd(h));
+        if !c.is_invalid() {
+            let _ = ImmNotifyIME(c, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
             let _ = ImmReleaseContext(hwnd(h), c);
         }
     }
@@ -387,5 +493,18 @@ pub fn call(c: Call) -> Option<u32> {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn utf16_cursor_handles_cjk_and_surrogates() {
+        assert_eq!(utf16_to_char_offset("hai'hao", 3), 3);
+        assert_eq!(utf16_to_char_offset("明天下午", 2), 2);
+        assert_eq!(utf16_to_char_offset("a😀b", 3), 2);
+        assert_eq!(utf16_to_char_offset("a😀b", 4), 3);
+        assert_eq!(utf16_to_char_offset("a😀b", 99), 3);
     }
 }
