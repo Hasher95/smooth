@@ -148,7 +148,7 @@ pub struct Palette {
 impl Palette {
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
         let (h, _, _) = accent.hsl();
-        let strength = strength.clamp(0.3, 0.95);
+        let strength = strength.clamp(0.05, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
             let base = Color::from_hsl(h, 0.16, 0.075);

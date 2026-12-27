@@ -50,6 +50,10 @@ choice!(
     DiskShows { Free, Activity }
 );
 choice!(Glass { Live, Wallpaper, Solid });
+choice!(
+    /// Optical finish of translucent glass surfaces.
+    GlassFinish { Liquid, Crystal, Frosted, Classic }
+);
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -175,7 +179,10 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
-    /// 0.3 (clear) – 0.95 (nearly solid).
+    pub finish: GlassFinish,
+    /// Gaussian blur sigma in device-independent pixels (0–48).
+    pub blur: f32,
+    /// 0.05 (ultra clear) – 0.95 (nearly solid).
     pub tint: f32,
     pub sheen: bool,
     /// `#rrggbb`; empty follows the wallpaper.
@@ -186,6 +193,13 @@ pub struct Look {
     pub marquee: bool,
     pub album_colour: bool,
     pub music_beat: Beat,
+}
+
+impl Look {
+    pub const TINT_MIN: f32 = 0.05;
+    pub const TINT_MAX: f32 = 0.95;
+    pub const BLUR_MIN: f32 = 0.0;
+    pub const BLUR_MAX: f32 = 48.0;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -333,6 +347,8 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
+            finish: GlassFinish::Liquid,
+            blur: 18.0,
             tint: 0.62,
             sheen: true,
             accent: String::new(),
@@ -465,7 +481,8 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
-        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(Look::TINT_MIN, Look::TINT_MAX) } else { 0.62 };
+        self.look.blur = if self.look.blur.is_finite() { self.look.blur.clamp(Look::BLUR_MIN, Look::BLUR_MAX).round() } else { 18.0 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -565,8 +582,10 @@ mod tests {
     }
     #[test]
     fn values_are_clamped() {
-        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
-        assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
+        let c = Config::parse("[look]\ntint = 9.0\nblur = 99.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
+        assert_eq!((c.look.tint, c.look.blur, c.look.accent.as_str(), c.alerts.seconds), (0.95, 48.0, "", 2));
+        let lo = Config::parse("[look]\ntint = 0.0\nblur = -5.0\nfinish = \"crystal\"\n");
+        assert_eq!((lo.look.tint, lo.look.blur, lo.look.finish), (0.05, 0.0, GlassFinish::Crystal));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
     }
 }

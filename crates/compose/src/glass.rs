@@ -60,8 +60,44 @@ impl Shadow {
     }
 }
 
+/// Optical finish of translucent glass surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Finish {
+    #[default]
+    Liquid,
+    Crystal,
+    Frosted,
+    Classic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassLook {
+    pub finish: Finish,
+    /// Gaussian blur sigma in DIPs (scaled by monitor DPI in the compositor).
+    pub blur: f32,
+}
+
+impl Default for GlassLook {
+    fn default() -> Self {
+        Self { finish: Finish::Liquid, blur: 18.0 }
+    }
+}
+
+/// Returns `(blur_sigma_px, saturation)` for a live backdrop brush.
+pub fn backdrop_params(look: GlassLook, scale: f32, dark: bool) -> (f32, f32) {
+    let base = (look.blur * scale).max(0.0);
+    match look.finish {
+        Finish::Classic => (0.0, if dark { 1.55 } else { 1.35 }),
+        Finish::Liquid => (base, if dark { 1.42 } else { 1.28 }),
+        Finish::Crystal => (base * 0.35, if dark { 1.18 } else { 1.12 }),
+        Finish::Frosted => (base * 1.75, if dark { 1.22 } else { 1.16 }),
+    }
+}
+
 pub struct GlassStyle {
     pub backdrop: Backdrop,
+    pub look: GlassLook,
+    pub scale: f32,
     /// Floating panels, popovers and menus.
     pub shadow: Shadow,
     /// Tighter, subtler shadow for low-elevation glass resting near the screen edge.
@@ -69,12 +105,12 @@ pub struct GlassStyle {
 }
 
 impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, look: GlassLook, scale: f32, strength: f32) -> Result<GlassStyle> {
         let (reach, corner) = ((20.0 * scale).round(), (22.0 * scale).round());
         let shadow = Shadow::new(gfx, reach, corner, (reach * 0.15).round(), strength * 0.72)?;
         let (close_reach, close_corner) = ((18.0 * scale).round(), (20.0 * scale).round());
         let close = Shadow::new(gfx, close_reach, close_corner, (close_reach * 0.14).round(), strength * 0.68)?;
-        Ok(GlassStyle { backdrop, shadow, close })
+        Ok(GlassStyle { backdrop, look, scale, shadow, close })
     }
 }
 
@@ -254,11 +290,21 @@ impl Glass {
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
+                    let (sigma, sat) = backdrop_params(s.look, s.scale, p.dark);
+                    let make_brush = |with_blur: bool| -> Result<CompositionEffectBrush> {
+                        let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+                        let input: IGraphicsEffectSource = src.cast()?;
+                        let fx = if with_blur && sigma >= 0.5 {
+                            let blurred: IGraphicsEffectSource = Effect::blur_quality(input, sigma).cast()?;
+                            Effect::saturation(blurred, sat)
+                        } else {
+                            Effect::saturation(input, sat)
+                        };
+                        let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+                        brush.SetSourceParameter(h!("behind"), &behind)?;
+                        Ok(brush)
+                    };
+                    let brush = make_brush(true).or_else(|_| make_brush(false))?;
                     self.backdrop.SetBrush(&brush)?;
                 } else {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
@@ -271,7 +317,8 @@ impl Glass {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow.reach))?.CreateBrush()?;
+                let sigma = (s.look.blur * s.scale).max(10.0 * s.scale);
+                let brush = c.CreateEffectFactory(&Effect::blur_quality(src.cast::<IGraphicsEffectSource>()?, sigma))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
@@ -291,15 +338,48 @@ impl Glass {
         let tint = c.CreateLinearGradientBrush()?;
         tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        let t_stops = tint.ColorStops()?;
+        match s.look.finish {
+            Finish::Liquid => {
+                let gloss = p.tint.0.mix(Color::WHITE, if p.dark { 0.08 } else { 0.18 });
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(gloss))?)?;
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.24, ui_color(p.tint.0))?)?;
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+            }
+            Finish::Crystal => {
+                let top = p.tint.0.alpha(p.tint.0.a * 0.65);
+                let bot = p.tint.1.alpha(p.tint.1.a * 0.65);
+                let gloss = top.mix(Color::WHITE, if p.dark { 0.05 } else { 0.12 });
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(gloss))?)?;
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.25, ui_color(top))?)?;
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bot))?)?;
+            }
+            Finish::Frosted | Finish::Classic => {
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
+                t_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+            }
+        }
         self.tint.SetBrush(&tint)?;
 
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
+        let r_stops = rim.ColorStops()?;
+        match s.look.finish {
+            Finish::Liquid => {
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.alpha((p.rim.a * 1.65).min(0.95))))?)?;
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.35, ui_color(p.rim.alpha((p.rim.a * 0.85).min(0.90))))?)?;
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha((p.rim.a * 0.45).min(0.80))))?)?;
+            }
+            Finish::Crystal => {
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.alpha((p.rim.a * 1.45).min(0.92))))?)?;
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha((p.rim.a * 0.40).min(0.80))))?)?;
+            }
+            Finish::Frosted | Finish::Classic => {
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
+                r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
+            }
+        }
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
         if let Some(s) = &*self.shine.borrow() {
@@ -756,6 +836,18 @@ mod tests {
 
     fn alpha_at(px: &[u8], n: u32, x: u32, y: u32) -> u8 {
         px[((y * n + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn backdrop_params_order_and_zero_blur() {
+        let s = |finish, blur| backdrop_params(GlassLook { finish, blur }, 1.25, true).0;
+        assert_eq!(s(Finish::Classic, 18.0), 0.0);
+        assert!(s(Finish::Crystal, 18.0) > 0.0);
+        assert!(s(Finish::Crystal, 18.0) < s(Finish::Liquid, 18.0));
+        assert!(s(Finish::Liquid, 18.0) < s(Finish::Frosted, 18.0));
+        assert_eq!(s(Finish::Liquid, 0.0), 0.0);
+        assert_eq!(s(Finish::Crystal, 0.0), 0.0);
+        assert_eq!(s(Finish::Frosted, 0.0), 0.0);
     }
 
     #[test]
