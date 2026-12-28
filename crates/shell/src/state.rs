@@ -124,6 +124,7 @@ pub enum Slide {
     Brightness(isize),
     App(String),
     Seek,
+    Blur,
     Tint,
     IconSize,
 }
