@@ -74,6 +74,10 @@ struct Machine {
     with: bool,
     alt: bool,
     shift: bool,
+    /// Windows itself has seen a Shift key held during this press.
+    shift_async: bool,
+    /// Hardware timestamp when `shift` became true.
+    shift_at: u32,
     alt_kept: bool,
     /// Windows does not know that Win is down, see `On::deaf`.
     hidden: bool,
@@ -93,6 +97,8 @@ impl Default for Machine {
             with: false,
             alt: false,
             shift: false,
+            shift_async: false,
+            shift_at: 0,
             alt_kept: false,
             hidden: false,
             down: [false; 256],
@@ -135,7 +141,7 @@ impl Machine {
     /// would be taken for shortcuts.
     fn agree(&mut self, vk: u16, h: Held, now: u32) {
         let win = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN);
-        if matches!(VIRTUAL_KEY(vk), VK_LMENU | VK_RMENU | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LCONTROL | VK_RCONTROL) {
+        if matches!(VIRTUAL_KEY(vk), VK_LMENU | VK_RMENU | VK_MENU | VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LCONTROL | VK_RCONTROL | VK_CONTROL) {
             // These change with this very event.
             return;
         }
@@ -158,7 +164,16 @@ impl Machine {
             }
         }
         self.alt &= h.alt;
-        self.shift &= h.shift;
+        if h.shift {
+            self.shift = true;
+            self.shift_async = true;
+        } else if self.shift && (self.shift_async || now.wrapping_sub(self.shift_at) >= 2000) {
+            self.shift = false;
+            self.shift_async = false;
+            self.down[VK_LSHIFT.0 as usize] = false;
+            self.down[VK_RSHIFT.0 as usize] = false;
+            self.down[VK_SHIFT.0 as usize] = false;
+        }
         if !h.ctrl {
             self.down[VK_LCONTROL.0 as usize] = false;
             self.down[VK_RCONTROL.0 as usize] = false;
@@ -231,7 +246,13 @@ impl Machine {
                 return out;
             }
             VK_LSHIFT | VK_RSHIFT | VK_SHIFT => {
-                self.shift = down;
+                let held = self.down[VK_LSHIFT.0 as usize] || self.down[VK_RSHIFT.0 as usize] || self.down[VK_SHIFT.0 as usize];
+                if held && !self.shift {
+                    (self.shift_async, self.shift_at) = (false, now);
+                } else if !held {
+                    self.shift_async = false;
+                }
+                self.shift = held;
                 self.with |= self.win && down;
                 return out;
             }
@@ -730,6 +751,45 @@ mod tests {
         assert!(v.iter().all(|v| *v == Verdict::default()));
         let v = run(&mut Machine::default(), &On { win: false, ..ALL }, &[(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
+    }
+    #[test]
+    fn alt_shift_tab_survives_lagged_async_shift_and_clears_stale_shift() {
+        let mut m = Machine::default();
+        assert_eq!(m.step(ALT, true, &ALL, 0, false), Verdict::default());
+        assert_eq!(m.step(VK_LSHIFT.0, true, &ALL, 10, false), Verdict::default());
+        // GetAsyncKeyState(VK_SHIFT) lags behind a fast Shift press.
+        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: false }, 20);
+        assert_eq!(m.step(TAB, true, &ALL, 20, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(true)) });
+        // Once Windows confirms Shift held and later released behind UAC/lock screen, stale Shift clears.
+        m.agree(TAB, Held { win: false, alt: true, shift: true, ctrl: false }, 30);
+        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: false }, 40);
+        assert_eq!(m.step(TAB, true, &ALL, 40, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+        // If Shift was never observed async, it clears after the 2s grace timeout.
+        let mut m2 = Machine::default();
+        m2.step(ALT, true, &ALL, 0, false);
+        m2.step(VK_LSHIFT.0, true, &ALL, 0, false);
+        m2.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: false }, 2500);
+        assert_eq!(m2.step(TAB, true, &ALL, 2500, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+    }
+    #[test]
+    fn releasing_one_shift_keeps_other_shift_active_for_alt_shift_tab() {
+        let mut m = Machine::default();
+        m.step(ALT, true, &ALL, 0, false);
+        m.step(VK_LSHIFT.0, true, &ALL, 10, false);
+        m.step(VK_RSHIFT.0, true, &ALL, 20, false);
+        m.step(VK_RSHIFT.0, false, &ALL, 30, false);
+        assert_eq!(m.step(TAB, true, &ALL, 40, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(true)) });
+        m.step(VK_LSHIFT.0, false, &ALL, 50, false);
+        assert_eq!(m.step(TAB, true, &ALL, 60, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
+    }
+    #[test]
+    fn shift_already_held_before_hook_reverses_alt_tab() {
+        let mut m = Machine::default();
+        m.step(ALT, true, &ALL, 0, false);
+        m.agree(TAB, Held { win: false, alt: true, shift: true, ctrl: false }, 10);
+        assert_eq!(m.step(TAB, true, &ALL, 10, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(true)) });
+        m.agree(TAB, Held { win: false, alt: true, shift: false, ctrl: false }, 20);
+        assert_eq!(m.step(TAB, true, &ALL, 20, false), Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
     }
     #[test]
     fn everything_off_changes_nothing() {
