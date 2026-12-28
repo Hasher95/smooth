@@ -617,6 +617,14 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(14.0);
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
             f.gap(16.0);
+            if t.duration > 0.0 {
+                let total_w = f.x;
+                if let Some(ui) = &mut f.ui {
+                    let progress = (t.now() / t.duration).clamp(0.0, 1.0) as f32;
+                    let col = music_color(st);
+                    ui.p.capsule_bottom_bar(rect(0.0, 0.0, total_w, f.h), 0.75, 2.5, progress, col.alpha(0.92), c.track.alpha(if c.dark { 0.24 } else { 0.20 }));
+                }
+            }
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };

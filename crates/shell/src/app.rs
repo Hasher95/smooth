@@ -509,14 +509,20 @@ impl App {
         } else if !stats {
             self.cancel(Tick::Stats);
         }
-        // The second hand: a running timer, or a song that is being looked at.
+        // The second hand: a running timer, or a song that is being looked at or showing its progress bar.
         let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
+        let pill_progress = self.visible
+            && !self.game
+            && playing
+            && self.st.pill() == Pill::Media
+            && self.st.track.as_ref().is_some_and(|t| t.duration > 0.0)
+            && self.screens.iter().any(|s| s.side.shows(Island::Pill));
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
+        } else if (home || pill_progress) && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -556,7 +562,9 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                let media_tick =
+                    self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) || (self.st.pill() == Pill::Media && self.st.track.as_ref().is_some_and(|t| t.playing && t.duration > 0.0));
+                self.dirty |= topic::TIMER | if media_tick { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {

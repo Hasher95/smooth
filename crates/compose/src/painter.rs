@@ -314,6 +314,58 @@ impl<'a> Painter<'a> {
         self.arc(x, y, radius, width, 0.0, 1.0, track);
         self.arc(x, y, radius, width, 0.0, value.clamp(0.0, 1.0), col);
     }
+    /// Tapered progress slice hugging the bottom of capsule `a` whose flat top edge meets the
+    /// rising left and right corner arcs at two sharp points (no blunt rounded ends).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capsule_bottom_bar(&self, a: Rect, inset: f32, thickness: f32, progress: f32, fill: Color, track: Color) {
+        if a.w <= 0.0 || a.h <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let Some(s) = capsule_bottom_slice(a, inset, thickness) else { return };
+        let g = self.path(|k| unsafe {
+            k.BeginFigure(v2(s.x_left, s.y_top), D2D1_FIGURE_BEGIN_FILLED);
+            k.AddArc(&D2D1_ARC_SEGMENT {
+                point: v2(s.cx_l, s.y_bot),
+                size: D2D_SIZE_F { width: s.rad, height: s.rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            if s.cx_r > s.cx_l {
+                k.AddLine(v2(s.cx_r, s.y_bot));
+            }
+            k.AddArc(&D2D1_ARC_SEGMENT {
+                point: v2(s.x_right, s.y_top),
+                size: D2D_SIZE_F { width: s.rad, height: s.rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            k.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        let Some(g) = g else { return };
+        if track.a > 0.0 {
+            if let Some(b) = self.brush(track) {
+                unsafe { self.dc.FillGeometry(&g, &b, None) }
+            }
+        }
+        let p = progress.clamp(0.0, 1.0);
+        if p > 0.0 && fill.a > 0.0 {
+            if let Some(b) = self.brush(fill) {
+                if p < 0.999 {
+                    let split_x = s.x_left + (s.x_right - s.x_left) * p;
+                    let clip = rect(s.x_left - 1.0, s.y_top - 1.0, (split_x - s.x_left + 1.0).max(0.0), s.y_bot - s.y_top + 2.0);
+                    unsafe {
+                        self.dc.PushAxisAlignedClip(&r(clip), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        self.dc.FillGeometry(&g, &b, None);
+                        self.dc.PopAxisAlignedClip();
+                    }
+                } else {
+                    unsafe { self.dc.FillGeometry(&g, &b, None) }
+                }
+            }
+        }
+    }
     /// A smooth line through `values` (0..=1, left to right), optionally with a soft fill below.
     pub fn chart(&self, a: Rect, values: &[f32], width: f32, col: Color, fill: bool) {
         if values.len() < 2 {
@@ -478,5 +530,64 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+struct CapsuleBottomSlice {
+    rad: f32,
+    cx_l: f32,
+    cx_r: f32,
+    y_bot: f32,
+    y_top: f32,
+    x_left: f32,
+    x_right: f32,
+}
+
+fn capsule_bottom_slice(a: Rect, inset: f32, thickness: f32) -> Option<CapsuleBottomSlice> {
+    let cap = (a.h / 2.0).min(a.w / 2.0);
+    let rad = cap - inset;
+    if rad <= 1.0 || thickness <= 0.0 {
+        return None;
+    }
+    let t = thickness.min(rad);
+    let cy = a.y + cap;
+    let y_bot = cy + rad;
+    let y_top = y_bot - t;
+    let dy = y_top - cy;
+    let dx = (rad * rad - dy * dy).max(0.0).sqrt();
+    let (cx_l, cx_r) = (a.x + cap, a.right() - cap);
+    let (x_left, x_right) = (cx_l - dx, cx_r + dx);
+    if x_right <= x_left {
+        return None;
+    }
+    Some(CapsuleBottomSlice { rad, cx_l, cx_r, y_bot, y_top, x_left, x_right })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_bottom_slice_tips_lie_on_corner_circles() {
+        let a = rect(0.0, 0.0, 220.0, 46.0);
+        let (inset, thickness) = (0.75, 2.5);
+        let s = capsule_bottom_slice(a, inset, thickness).unwrap();
+        let cy = a.y + 23.0;
+
+        let dl = (s.x_left - s.cx_l).hypot(s.y_top - cy);
+        let dr = (s.x_right - s.cx_r).hypot(s.y_top - cy);
+        assert!((dl - s.rad).abs() < 0.001);
+        assert!((dr - s.rad).abs() < 0.001);
+        assert!(((a.w - s.x_right) - s.x_left).abs() < 0.001);
+        assert!(((s.y_bot - s.y_top) - thickness).abs() < 0.001);
+        assert!(s.x_left < s.cx_l && s.x_right > s.cx_r);
+    }
+
+    #[test]
+    fn capsule_bottom_slice_rejects_invalid_dimensions() {
+        let a = rect(0.0, 0.0, 200.0, 46.0);
+        assert!(capsule_bottom_slice(a, 0.75, 0.0).is_none());
+        assert!(capsule_bottom_slice(a, 0.75, -1.0).is_none());
+        assert!(capsule_bottom_slice(a, 23.0, 2.5).is_none());
     }
 }
