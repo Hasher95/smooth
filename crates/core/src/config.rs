@@ -171,6 +171,7 @@ pub struct Look {
     pub glass: Glass,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
+    pub sheen: bool,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -326,6 +327,7 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
+            sheen: true,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,

@@ -221,6 +221,20 @@ impl App {
         }
     }
 
+    /// Update the specular reflection on a surface, or fade it out when `at` is `None`.
+    fn shine(&mut self, n: usize, slot: Slot, at: Option<(f32, f32)>) {
+        let on = self.st.cfg.look.sheen && !self.motion.reduced;
+        match (on, at) {
+            (true, Some((x, y))) => {
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.glass.shine_at((x - s.rect.x) * cx.scale, (y - s.rect.y) * cx.scale, cx.scale, cx.st.pal.dark));
+            }
+            _ => {
+                let time = if on { Duration::from_millis(220) } else { Duration::from_millis(140) };
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.glass.shine_off(time));
+            }
+        }
+    }
+
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
@@ -231,6 +245,9 @@ impl App {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
+            if let (Some((_, slot, _)), Some(pos)) = (hit, at) {
+                self.shine(n, slot, Some(pos));
+            }
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
@@ -238,6 +255,7 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
+                self.shine(k, slot, None);
                 if let Slot::Bar(i) = slot {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
@@ -248,6 +266,7 @@ impl App {
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
+            self.shine(n, slot, at);
             if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
                 self.screens[n].lift(&self.st, i, true, self.motion);
             }

@@ -554,3 +554,5 @@ km/h = km/h
 10 s = 10 sn
 20 s = 20 sn
 Auto = Otomatik
+Specular sheen = Cam yansıması
+A subtle light follows the pointer across the glass = İmleci cam üzerinde hafif bir ışık takip eder

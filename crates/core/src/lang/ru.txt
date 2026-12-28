@@ -551,3 +551,5 @@ km/h = км/ч
 10 s = 10 с
 20 s = 20 с
 Auto = Авто
+Specular sheen = Блик стекла
+A subtle light follows the pointer across the glass = Мягкий блик следует за курсором по стеклу

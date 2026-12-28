@@ -713,6 +713,11 @@ impl Overlay {
             s.page.levels(v, time);
         }
     }
+    pub fn shine_off_all(&self, time: Duration) {
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.tip, &self.cargo].into_iter().flatten()) {
+            let _ = s.glass.shine_off(time);
+        }
+    }
     pub fn has_wave(&self) -> bool {
         self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
     }

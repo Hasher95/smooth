@@ -555,3 +555,5 @@ km/h = km/h
 10 s = 10 giây
 20 s = 20 giây
 Auto = Tự động
+Specular sheen = Ánh phản chiếu kính
+A subtle light follows the pointer across the glass = Một ánh sáng dịu nhẹ đi theo con trỏ trên mặt kính

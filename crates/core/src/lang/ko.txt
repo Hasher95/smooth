@@ -553,3 +553,5 @@ km/h = km/h
 10 s = 10초
 20 s = 20초
 Auto = 자동
+Specular sheen = 유리 반사광
+A subtle light follows the pointer across the glass = 포인터를 따라 유리 위에 은은한 빛이 비칩니다

@@ -554,3 +554,5 @@ km/h = km/h
 10 s = 10 秒
 20 s = 20 秒
 Auto = 自動
+Specular sheen = 玻璃高光
+A subtle light follows the pointer across the glass = 柔和的光暈隨指標在玻璃上移動

@@ -554,3 +554,5 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Specular sheen = Brillo especular
+A subtle light follows the pointer across the glass = Una luz sutil sigue el puntero sobre el cristal

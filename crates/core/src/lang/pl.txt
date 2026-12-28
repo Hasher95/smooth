@@ -551,3 +551,5 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Specular sheen = Połysk szkła
+A subtle light follows the pointer across the glass = Delikatne światło podąża za kursorem po szkle

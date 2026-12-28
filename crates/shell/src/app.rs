@@ -1212,6 +1212,9 @@ impl App {
         for s in &mut self.screens {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
+            if !self.st.cfg.look.sheen || self.motion.reduced {
+                s.shine_off_all(Duration::ZERO);
+            }
         }
         self.dirty = topic::ALL;
     }
