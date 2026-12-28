@@ -36,10 +36,30 @@ pub struct TextStyle {
 
 type Key = (u32, u16, Align, bool, bool);
 
+/// Cached single-line layout for O(1) hit-testing, caret positioning, and editing draw.
+struct LineCache {
+    key: (String, u32, u16),
+    layout: IDWriteTextLayout,
+    width: f32,
+    height: f32,
+}
+
+/// Cached wrapped paragraph layout so measure + draw share one DirectWrite layout.
+struct WrappedCache {
+    key: (String, u32, u16, u32),
+    layout: IDWriteTextLayout,
+    width: f32,
+    height: f32,
+}
+
+const LINE_CACHE_CAP: usize = 8;
+const WRAPPED_CACHE_CAP: usize = 16;
+
 /// Fonts; the same for every device.
 pub struct Shared {
     dwrite: IDWriteFactory,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
+    edit_formats: RefCell<HashMap<(u32, u16), IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
     /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
     locale: RefCell<HSTRING>,
@@ -47,6 +67,8 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    lines: RefCell<Vec<LineCache>>,
+    wrapped: RefCell<Vec<WrappedCache>>,
     /// Texts that did not fit where they were drawn, once somebody asked for them.
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
@@ -65,8 +87,11 @@ impl Shared {
                 dwrite,
                 tabular,
                 widths: Default::default(),
+                lines: Default::default(),
+                wrapped: Default::default(),
                 cut: Default::default(),
                 formats: Default::default(),
+                edit_formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
@@ -78,7 +103,10 @@ impl Shared {
         let sys = name.is_empty() || !self.has_family(name);
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
+        self.edit_formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.lines.borrow_mut().clear();
+        self.wrapped.borrow_mut().clear();
     }
     /// Texts that were drawn since the last call and had to be cut. Nothing is collected before the first one.
     pub fn cut(&self) -> Vec<String> {
@@ -89,7 +117,10 @@ impl Shared {
         if *self.locale.borrow() != tag {
             *self.locale.borrow_mut() = tag.into();
             self.formats.borrow_mut().clear();
+            self.edit_formats.borrow_mut().clear();
             self.widths.borrow_mut().clear();
+            self.lines.borrow_mut().clear();
+            self.wrapped.borrow_mut().clear();
         }
     }
     pub fn has_family(&self, name: &str) -> bool {
@@ -129,6 +160,77 @@ impl Shared {
             Ok(f)
         }
     }
+    fn edit_format(&self, size: f32, weight: u16) -> Result<IDWriteTextFormat> {
+        let key = ((size * 100.0) as u32, weight);
+        if let Some(f) = self.edit_formats.borrow().get(&key) {
+            return Ok(f.clone());
+        }
+        unsafe {
+            let fam = self.family.borrow();
+            let name = if size >= 18.0 { fam.1.clone() } else { fam.0.clone() };
+            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            self.edit_formats.borrow_mut().insert(key, f.clone());
+            Ok(f)
+        }
+    }
+    fn line_layout(&self, text: &str, size: f32, weight: u16) -> Result<(IDWriteTextLayout, f32, f32)> {
+        let size_100 = (size * 100.0) as u32;
+        {
+            let mut cache = self.lines.borrow_mut();
+            if let Some(pos) = cache.iter().position(|e| e.key.1 == size_100 && e.key.2 == weight && e.key.0 == text) {
+                let entry = cache.remove(pos);
+                let out = (entry.layout.clone(), entry.width, entry.height);
+                cache.push(entry);
+                return Ok(out);
+            }
+        }
+        unsafe {
+            let f = self.edit_format(size, weight)?;
+            let utf: Vec<u16> = text.encode_utf16().collect();
+            let l = self.dwrite.CreateTextLayout(&utf, &f, 1e5, 1e5)?;
+            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 })?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            let (w, h) = (m.widthIncludingTrailingWhitespace, m.height);
+            let mut cache = self.lines.borrow_mut();
+            if cache.len() >= LINE_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(LineCache { key: (text.to_string(), size_100, weight), layout: l.clone(), width: w, height: h });
+            Ok((l, w, h))
+        }
+    }
+    fn wrapped_layout(&self, text: &str, size: f32, weight: u16, wrap: f32) -> Result<(IDWriteTextLayout, f32, f32)> {
+        let size_100 = (size * 100.0) as u32;
+        let wrap_100 = (wrap * 100.0).round() as u32;
+        {
+            let mut cache = self.wrapped.borrow_mut();
+            if let Some(pos) = cache.iter().position(|e| e.key.1 == size_100 && e.key.2 == weight && e.key.3 == wrap_100 && e.key.0 == text) {
+                let entry = cache.remove(pos);
+                let out = (entry.layout.clone(), entry.width, entry.height);
+                cache.push(entry);
+                return Ok(out);
+            }
+        }
+        unsafe {
+            let f = self.format(size, weight, Align::Left, true, false)?;
+            let utf: Vec<u16> = text.encode_utf16().collect();
+            let l = self.dwrite.CreateTextLayout(&utf, &f, wrap, 1e5)?;
+            l.SetTypography(&self.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 })?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            let (w, h) = (m.widthIncludingTrailingWhitespace, m.height);
+            let mut cache = self.wrapped.borrow_mut();
+            if cache.len() >= WRAPPED_CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(WrappedCache { key: (text.to_string(), size_100, weight, wrap_100), layout: l.clone(), width: w, height: h });
+            Ok((l, w, h))
+        }
+    }
     fn layout(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> Result<IDWriteTextLayout> {
         unsafe {
             let f = self.format(size, weight, Align::Left, wrap.is_some(), false)?;
@@ -139,27 +241,55 @@ impl Shared {
     }
     /// Width and height of one line, or of a wrapped paragraph.
     pub fn measure(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>) -> (f32, f32) {
+        if let Some(w) = wrap {
+            return self.wrapped_layout(text, size, weight, w).map_or((0.0, 0.0), |(_, w, h)| (w, h));
+        }
         let key = (text.to_string(), (size * 100.0) as u32, weight);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
+        if let Some(m) = self.widths.borrow().get(&key) {
             return *m;
         }
         let mut m = DWRITE_TEXT_METRICS::default();
-        let Ok(()) = self.layout(text, size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
+        let Ok(()) = self.layout(text, size, weight, None).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
-        if wrap.is_none() {
-            let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
-            }
-            w.insert(key, out);
+        let mut w = self.widths.borrow_mut();
+        if w.len() > 2000 {
+            w.clear();
         }
+        w.insert(key, out);
         out
+    }
+    /// Horizontal caret offset in DIPs for character index `char_pos` on a single cached line.
+    pub fn x_at(&self, text: &str, size: f32, weight: u16, char_pos: usize) -> f32 {
+        if text.is_empty() || char_pos == 0 {
+            return 0.0;
+        }
+        let Ok((l, width, _)) = self.line_layout(text, size, weight) else { return 0.0 };
+        let mut u16_pos = 0usize;
+        let mut chars = 0usize;
+        for ch in text.chars() {
+            if chars == char_pos {
+                break;
+            }
+            u16_pos += ch.len_utf16();
+            chars += 1;
+        }
+        if chars < char_pos || text.chars().nth(char_pos).is_none() {
+            return width;
+        }
+        unsafe {
+            let (mut px, mut py, mut m) = (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+            if l.HitTestTextPosition(u16_pos as u32, false, &mut px, &mut py, &mut m).is_ok() {
+                px
+            } else {
+                width
+            }
+        }
     }
     /// Which character is at `x`.
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
         unsafe {
             let (mut trail, mut inside, mut m) = (BOOL(0), BOOL(0), DWRITE_HIT_TEST_METRICS::default());
-            let Ok(l) = self.layout(text, size, weight, None) else { return 0 };
+            let Ok((l, _, _)) = self.line_layout(text, size, weight) else { return 0 };
             if l.HitTestPoint(x, 1.0, &mut trail, &mut inside, &mut m).is_err() {
                 return 0;
             }
@@ -214,11 +344,14 @@ fn v2(x: f32, y: f32) -> Vector2 {
 
 impl<'a> Painter<'a> {
     pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
+        Self::with_seen(dc, gfx, base, scale, size, rect(0.0, 0.0, size.0, size.1))
+    }
+    pub(crate) fn with_seen(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32), seen: Rect) -> Self {
         unsafe {
             dc.SetTransform(&base);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         }
-        Self { dc, gfx, base, scale, size, seen: rect(0.0, 0.0, size.0, size.1), clips: vec![] }
+        Self { dc, gfx, base, scale, size, seen, clips: vec![] }
     }
     pub fn shared(&self) -> &'a Shared {
         &self.gfx.shared
@@ -493,11 +626,30 @@ impl<'a> Painter<'a> {
         let Some(b) = self.brush(t.color) else { return };
         unsafe {
             let sh = &self.gfx.shared;
+            if t.wrap && t.align == Align::Left {
+                if let Ok((l, _, h)) = sh.wrapped_layout(s, t.size, t.weight, a.w) {
+                    if h <= a.h + 0.5 {
+                        self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        return;
+                    }
+                }
+            }
             let Ok(f) = sh.format(t.size, t.weight, t.align, t.wrap, false) else { return };
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+    /// Draw a single-line text field using the cached layout (caller clips to `a`).
+    pub fn edit_text(&self, s: &str, a: Rect, shift: f32, size: f32, weight: u16, color: Color) {
+        if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let Some(b) = self.brush(color) else { return };
+        let Ok((l, _, h)) = self.gfx.shared.line_layout(s, size, weight) else { return };
+        unsafe {
+            self.dc.DrawTextLayout(v2(a.x - shift, a.y + (a.h - h) * 0.5), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
     }
     pub fn measure(&self, s: &str, size: f32, weight: u16) -> f32 {
@@ -667,5 +819,46 @@ mod tests {
         assert!(capsule_bottom_slice(a, 0.75, 0.0).is_none());
         assert!(capsule_bottom_slice(a, 0.75, -1.0).is_none());
         assert!(capsule_bottom_slice(a, 23.0, 2.5).is_none());
+    }
+
+    #[test]
+    fn x_at_matches_prefix_measure_across_scripts() {
+        let sh = crate::gfx::Gfx::fonts().expect("DirectWrite fonts");
+        let samples = ["Hello world!   ", "Été à Paris, façade & cœur", "zażółć gęślą jaźń", "日本語テスト文字列", "Prompt 🚀✨ done "];
+        for s in samples {
+            let total = s.chars().count();
+            for i in 0..=total {
+                let prefix: String = s.chars().take(i).collect();
+                let got = sh.x_at(s, 13.0, 400, i);
+                let want = sh.measure(&prefix, 13.0, 400, None).0;
+                assert!((got - want).abs() < 0.5, "mismatch at char {i} of {s:?}: x_at={got} measure={want}");
+            }
+        }
+    }
+
+    #[test]
+    fn cached_hit_test_and_wrapped_measure_scale_smoothly() {
+        let sh = crate::gfx::Gfx::fonts().expect("DirectWrite fonts");
+        let chunk = "Enhance this prompt for clarity, structure, and verifiable output. ";
+        let long: String = chunk.repeat(30);
+        assert!(long.chars().count() >= 1900);
+        // Warm cache once (mirrors opening the panel).
+        let _ = sh.x_at(&long, 13.0, 400, long.chars().count());
+        let _ = sh.measure(&long, 13.0, 400, Some(396.0));
+        let start = std::time::Instant::now();
+        let mut last_idx = 0usize;
+        for step in 0..200 {
+            let target = (step * 9) % long.chars().count();
+            let px = sh.x_at(&long, 13.0, 400, target);
+            let idx = sh.char_at(&long, 13.0, 400, px + 0.1);
+            let _ = sh.x_at(&long, 13.0, 400, idx);
+            let _ = sh.x_at(&long, 13.0, 400, 0);
+            let _ = sh.measure(&long, 13.0, 400, Some(396.0));
+            last_idx = idx;
+            assert!(idx.abs_diff(target) <= 1, "step {step}: target={target} px={px} got={idx}");
+        }
+        let elapsed = start.elapsed();
+        eprintln!("200 cached drag-select iterations on {} chars: {:?} (last_idx={last_idx})", long.chars().count(), elapsed);
+        assert!(elapsed.as_millis() < 500, "cached hit-test too slow: {elapsed:?}");
     }
 }

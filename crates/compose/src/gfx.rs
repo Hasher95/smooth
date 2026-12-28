@@ -1,11 +1,12 @@
 //! Devices shared by the whole process, and surfaces to paint on.
 use crate::painter::{Painter, Shared};
+use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::*;
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -171,6 +172,36 @@ impl Layer {
             draw(&mut Painter::new(&dc, &self.gfx, base, scale, (w, h)));
             interop.EndDraw()?;
             self.painted.set(self.gfx.generation());
+            Ok(())
+        }
+    }
+    /// Repaint only `dirty` (in DIPs) when the surface already exists at the same size and generation.
+    pub fn paint_rect(&self, w: f32, h: f32, scale: f32, dirty: Rect, draw: impl FnOnce(&mut Painter)) -> Result<()> {
+        let px = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+        if self.surface.borrow().is_none() || self.size.get() != px || self.stale() {
+            return self.paint(w, h, scale, draw);
+        }
+        let update = RECT {
+            left: ((dirty.x * scale).floor() as i32 - 2).clamp(0, px.0),
+            top: ((dirty.y * scale).floor() as i32 - 2).clamp(0, px.1),
+            right: ((dirty.right() * scale).ceil() as i32 + 2).clamp(0, px.0),
+            bottom: ((dirty.bottom() * scale).ceil() as i32 + 2).clamp(0, px.1),
+        };
+        if update.left >= update.right || update.top >= update.bottom {
+            return Ok(());
+        }
+        unsafe {
+            let slot = self.surface.borrow();
+            let interop: ICompositionDrawingSurfaceInterop = slot.as_ref().unwrap().cast()?;
+            let mut at = POINT::default();
+            let dc: ID2D1DeviceContext = interop.BeginDraw(Some(&update), &mut at)?;
+            dc.SetDpi(96.0, 96.0);
+            let base = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: (at.x - update.left) as f32, M32: (at.y - update.top) as f32 };
+            dc.SetTransform(&base);
+            dc.Clear(None);
+            let seen = rect(update.left as f32 / scale, update.top as f32 / scale, (update.right - update.left) as f32 / scale, (update.bottom - update.top) as f32 / scale);
+            draw(&mut Painter::with_seen(&dc, &self.gfx, base, scale, (w, h), seen));
+            interop.EndDraw()?;
             Ok(())
         }
     }

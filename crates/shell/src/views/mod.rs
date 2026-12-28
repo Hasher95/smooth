@@ -229,6 +229,67 @@ pub fn draw(ui: &mut Ui, w: &What) {
     }
 }
 
+/// Content signature for a surface's scrollable body so pure edit repaints can skip it.
+pub fn body_key(st: &State, w: &What) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    if *w != What::Widget(smooth_core::config::Island::Prompt) {
+        return None;
+    }
+    let mut h = DefaultHasher::new();
+    match &st.prompt {
+        PromptState::Done { text, usage, .. } => {
+            1u8.hash(&mut h);
+            text.hash(&mut h);
+            if let Some(u) = usage {
+                true.hash(&mut h);
+                u.input_tokens.hash(&mut h);
+                u.output_tokens.hash(&mut h);
+                u.thoughts_tokens.hash(&mut h);
+                u.cost_usd.map(f64::to_bits).hash(&mut h);
+                u.estimated.hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        PromptState::Error(msg) => {
+            2u8.hash(&mut h);
+            msg.hash(&mut h);
+        }
+        PromptState::Idle => {
+            3u8.hash(&mut h);
+            let draft = st.draft(Field::Prompt);
+            if draft.chars().count() > 48 {
+                draft.hash(&mut h);
+            } else {
+                "".hash(&mut h);
+            }
+        }
+        PromptState::Working(_) => {
+            4u8.hash(&mut h);
+        }
+    }
+    Some(h.finish())
+}
+
+/// Chrome signature for edit-only partial repaints (same field, same surrounding layout).
+pub fn edit_chrome_key(st: &State, w: &What) -> Option<(Field, u64)> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    if *w != What::Widget(smooth_core::config::Island::Prompt) {
+        return None;
+    }
+    let draft = st.draft(Field::Prompt);
+    let has_any = !draft.is_empty() || !matches!(st.prompt, PromptState::Idle);
+    let idle_preview = matches!(st.prompt, PromptState::Idle) && draft.chars().count() > 48;
+    let focused = st.field == Some(Field::Prompt);
+    let mut h = DefaultHasher::new();
+    has_any.hash(&mut h);
+    idle_preview.hash(&mut h);
+    focused.hash(&mut h);
+    Some((Field::Prompt, h.finish()))
+}
+
 /// The scrolled part, if `draw` declared one. The area is as wide as the window onto it.
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
@@ -263,5 +324,67 @@ mod tests {
         assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
         assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
+    }
+
+    #[test]
+    fn prompt_keys_skip_unchanged_body_and_chrome() {
+        use smooth_core::config::Island;
+        use smooth_core::edit::TextBox;
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let w = What::Widget(Island::Prompt);
+
+        st.field = Some(Field::Prompt);
+        st.drafts.insert(Field::Prompt, TextBox::new("hello"));
+        let chrome_1 = edit_chrome_key(&st, &w).unwrap();
+        let body_1 = body_key(&st, &w).unwrap();
+
+        // Typing within 1..=48 chars keeps both keys stable (partial field repaint, skip body).
+        st.drafts.get_mut(&Field::Prompt).unwrap().insert(" world");
+        assert_eq!(edit_chrome_key(&st, &w).unwrap(), chrome_1);
+        assert_eq!(body_key(&st, &w).unwrap(), body_1);
+
+        // Crossing 0 <-> 1 flips chrome key (Clear button appears/disappears).
+        st.drafts.insert(Field::Prompt, TextBox::new(""));
+        assert_ne!(edit_chrome_key(&st, &w).unwrap(), chrome_1);
+
+        // Idle > 48 chars: caret/selection changes keep both keys stable; text change flips body key.
+        let long = "a".repeat(60);
+        st.drafts.insert(Field::Prompt, TextBox::new(&long));
+        let chrome_long = edit_chrome_key(&st, &w).unwrap();
+        let body_long = body_key(&st, &w).unwrap();
+        assert_ne!(chrome_long, chrome_1);
+        assert_ne!(body_long, body_1);
+        st.drafts.get_mut(&Field::Prompt).unwrap().place(10, true);
+        assert_eq!(edit_chrome_key(&st, &w).unwrap(), chrome_long);
+        assert_eq!(body_key(&st, &w).unwrap(), body_long);
+        st.drafts.get_mut(&Field::Prompt).unwrap().place(10, false);
+        st.drafts.get_mut(&Field::Prompt).unwrap().insert("b");
+        assert_ne!(body_key(&st, &w).unwrap(), body_long);
+        assert_eq!(edit_chrome_key(&st, &w).unwrap(), chrome_long);
+
+        // Done / Error: draft edits & selection changes keep body key identical.
+        st.prompt = PromptState::Done { text: "Enhanced output".into(), copied: false, usage: None };
+        let body_done = body_key(&st, &w).unwrap();
+        let chrome_done = edit_chrome_key(&st, &w).unwrap();
+        st.drafts.insert(Field::Prompt, TextBox::new("completely different draft"));
+        assert_eq!(body_key(&st, &w).unwrap(), body_done);
+        assert_eq!(edit_chrome_key(&st, &w).unwrap(), chrome_done);
+        st.prompt = PromptState::Done { text: "Other output".into(), copied: false, usage: None };
+        assert_ne!(body_key(&st, &w).unwrap(), body_done);
+
+        st.prompt = PromptState::Error("oops".into());
+        let body_err = body_key(&st, &w).unwrap();
+        st.drafts.insert(Field::Prompt, TextBox::new("x"));
+        assert_eq!(body_key(&st, &w).unwrap(), body_err);
+
+        // Focus change flips chrome key.
+        let focused_key = edit_chrome_key(&st, &w).unwrap();
+        st.field = None;
+        assert_ne!(edit_chrome_key(&st, &w).unwrap(), focused_key);
+
+        // Non-prompt views opt out.
+        assert!(body_key(&st, &What::Home).is_none());
+        assert!(edit_chrome_key(&st, &What::Home).is_none());
     }
 }

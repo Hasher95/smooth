@@ -91,6 +91,38 @@ impl Body {
         host.Children()?.InsertAtTop(&clip)?;
         Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
     }
+    fn all_fresh(&self, k: f32) -> bool {
+        let tile = tile(k);
+        let last = ((self.total / tile).ceil() as i32 - 1).max(0);
+        let from = (((self.scroll - tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        let to = (((self.scroll + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
+        (from..=to).all(|i| self.strips.get(&i).is_some_and(|l| !l.stale()))
+    }
+    fn resize_total(&mut self, cx: &Cx, total: f32) -> Result<()> {
+        let k = cx.scale;
+        self.total = total;
+        self.scroll = self.scroll.clamp(0.0, self.limit());
+        glide(&self.scroller, 0.0, -(self.scroll * k).round(), None)?;
+        let size = Vector2 { X: self.area.w * k, Y: self.total * k };
+        self.hover.visual.SetSize(size)?;
+        if let Some(f) = &self.ring {
+            f.visual.SetSize(size)?;
+        }
+        if let Some(f) = &self.focus {
+            f.visual.SetSize(size)?;
+        }
+        let scrolling = self.limit() > 0.0;
+        for (&i, l) in &self.strips {
+            let (y, _) = strip(i, self.total, k);
+            let top = (y * k).round();
+            if scrolling {
+                soft_edges(cx.gfx, l, &self.scroller.cast()?, top, self.area.h * k, self.total * k, 26.0 * k)?;
+            } else {
+                l.visual.SetBrush(l.brush())?;
+            }
+        }
+        self.mark(k, None)
+    }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
         let tile = tile(k);
@@ -255,6 +287,8 @@ pub struct Page {
     turned: bool,
     /// Follows the pointer, so it is not told where to be.
     pub held: Option<String>,
+    body_sig: Option<u64>,
+    edit_chrome_sig: Option<(Field, u64)>,
     pub out: Out,
 }
 
@@ -282,6 +316,8 @@ impl Page {
             gone: vec![],
             turned: false,
             held: None,
+            body_sig: None,
+            edit_chrome_sig: None,
             out: Out::default(),
         })
     }
@@ -302,11 +338,13 @@ impl Page {
 
     /// `at`: the glass' target in units of the interface. `swap`: another list under the same
     /// chrome, so the list cross-fades and starts at its top, however alike the two lists are.
-    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool) -> Result<()> {
+    fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, swap: bool, edit_only: bool) -> Result<()> {
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
             self.size = p;
+            self.body_sig = None;
+            self.edit_chrome_sig = None;
             glass.pin(&self.root, p.w, p.h)?;
             glass.pin(&self.above, p.w, p.h)?;
             // These are as large as the page.
@@ -314,18 +352,38 @@ impl Page {
                 self.drop_part(&f.visual);
             }
         }
+        if swap {
+            self.body_sig = None;
+            self.edit_chrome_sig = None;
+        }
+        let edit_sig = views::edit_chrome_key(cx.st, w);
+        let partial_rect = if edit_only && !swap && !self.chrome.stale() && edit_sig.is_some() && edit_sig == self.edit_chrome_sig {
+            edit_sig.and_then(|(f, _)| self.out.spots.iter().find(|s| matches!(s.act, crate::state::Act::Field(x) if x == f)).map(|s| s.r))
+        } else {
+            None
+        };
         let mut out = Out::default();
-        self.chrome.paint(at.w, at.h, k, |p| {
-            let mut ui = Ui::new(p, cx.st, cx.ctx);
-            views::draw(&mut ui, w);
-            out = ui.out;
-        })?;
+        if let Some(dirty_r) = partial_rect {
+            self.chrome.paint_rect(at.w, at.h, k, dirty_r, |p| {
+                let mut ui = Ui::new(p, cx.st, cx.ctx);
+                views::draw(&mut ui, w);
+                out = ui.out;
+            })?;
+        } else {
+            self.chrome.paint(at.w, at.h, k, |p| {
+                let mut ui = Ui::new(p, cx.st, cx.ctx);
+                views::draw(&mut ui, w);
+                out = ui.out;
+            })?;
+        }
+        self.edit_chrome_sig = edit_sig;
         self.out = out;
         self.parts(cx)?;
         self.sprites(cx)?;
         match self.out.body {
             Some((area, total)) => {
-                if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                let body_sig = views::body_key(cx.st, w);
+                if swap || self.body.as_ref().is_none_or(|b| b.area != area) {
                     let was = self.body.take();
                     let mut b = Body::new(cx, &self.root, area, total)?;
                     if swap {
@@ -342,10 +400,19 @@ impl Page {
                     // It must be in its place before it is seen for the first time.
                     b.mark(k, None)?;
                     self.body = Some(b);
+                    self.body_sig = None;
+                } else if self.body.as_ref().is_some_and(|b| b.total != total) {
+                    self.body.as_mut().unwrap().resize_total(cx, total)?;
+                    self.body_sig = None;
                 }
-                self.body.as_mut().unwrap().paint(cx, w, true)?;
+                let skip_body = !swap && body_sig.is_some() && body_sig == self.body_sig && self.body.as_ref().is_some_and(|b| b.all_fresh(k));
+                if !skip_body {
+                    self.body.as_mut().unwrap().paint(cx, w, true)?;
+                    self.body_sig = body_sig;
+                }
             }
             None => {
+                self.body_sig = None;
                 if let Some(b) = self.body.take() {
                     if swap {
                         self.retire(cx, b)?;
@@ -823,7 +890,7 @@ impl Surface {
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
-        s.page.paint(cx, &s.glass, what, r, false)?;
+        s.page.paint(cx, &s.glass, what, r, false, false)?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
@@ -844,7 +911,7 @@ impl Surface {
             // The chrome is painted again where it stands; only the list cross-fades.
             self.key = key;
             self.swapped = true;
-            self.page.paint(cx, &self.glass, what, r, true)?;
+            self.page.paint(cx, &self.glass, what, r, true, false)?;
         } else if change == views::Change::Page {
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
@@ -859,7 +926,7 @@ impl Surface {
                 self.glass.pin(&next.above, next.size.w, next.size.h)?;
                 next.ring = Some(f);
             }
-            next.paint(cx, &self.glass, what, r, false)?;
+            next.paint(cx, &self.glass, what, r, false, false)?;
             let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
             if !into.is_zero() {
                 let (ax, ay) = self.glass.anchor();
@@ -877,7 +944,8 @@ impl Surface {
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
         } else if sized || other || dirty & views::topics(what) != 0 {
-            self.page.paint(cx, &self.glass, what, r, false)?;
+            let edit_only = !sized && !other && (dirty & views::topics(what)) == views::topic::EDIT;
+            self.page.paint(cx, &self.glass, what, r, false, edit_only)?;
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
@@ -889,7 +957,7 @@ impl Surface {
             p.remove(&self.glass);
         }
         let mut next = Page::new(cx, &self.glass)?;
-        next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+        next.paint(cx, &self.glass, &self.what, self.rect, false, false)?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }

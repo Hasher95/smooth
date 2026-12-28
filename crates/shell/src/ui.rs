@@ -326,15 +326,18 @@ impl<'a, 'p> Ui<'a, 'p> {
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = matches!(f, Field::WifiPassword | Field::PromptKey);
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(if on { t.display_text() } else { t.text.clone() });
+        let shown: std::borrow::Cow<'_, str> = if secret {
+            let n = if on && t.composing() { t.display_text().chars().count() } else { t.len() };
+            std::borrow::Cow::Owned("•".repeat(n))
+        } else if on && t.composing() {
+            std::borrow::Cow::Owned(t.display_text())
+        } else {
+            std::borrow::Cow::Borrowed(t.text.as_str())
+        };
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| {
-            let prefix: String = shown.chars().take(at).collect();
-            self.p.measure(&prefix, size, 400)
-        };
+        let x = |at: usize| self.p.shared().x_at(&shown, size, 400, at);
         let caret = x(if on { t.display_caret() } else { t.caret });
         let preedit = on.then(|| t.preedit_range()).flatten().map(|(l, r)| (x(l), x(r)));
         let marked = if preedit.is_some() {
@@ -351,7 +354,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
         }
         if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            self.p.edit_text(&shown, a, shift, size, 400, self.c.text);
         }
         if let Some((l, r)) = preedit {
             let y = a.cy() + size * 0.65;

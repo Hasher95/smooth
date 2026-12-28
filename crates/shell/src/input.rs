@@ -809,15 +809,24 @@ impl App {
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
-        let shown = if matches!(f, Field::WifiPassword | Field::PromptKey) { "•".repeat(t.len()) } else { t.text.clone() };
-        t.place(sh.char_at(&shown, size, 400, x - left), select);
-        self.dirty |= topic::EDIT;
+        let before = (t.caret, t.anchor, t.preedit.is_some());
+        let at = if matches!(f, Field::WifiPassword | Field::PromptKey) {
+            let shown = "•".repeat(t.len());
+            sh.char_at(&shown, size, 400, x - left)
+        } else {
+            sh.char_at(&t.text, size, 400, x - left)
+        };
+        t.place(at, select);
+        if (t.caret, t.anchor, t.preedit.is_some()) != before {
+            self.dirty |= topic::EDIT;
+        }
     }
     /// Typing into a field; `true` when it changed the text.
     fn edit_key(&mut self, f: Field, k: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         let host = self.link_host();
         let t = self.st.drafts.entry(f).or_default();
         let before = t.text.clone();
+        let before_cursor = (t.caret, t.anchor, t.preedit.is_some());
         match k {
             VK_LEFT => t.go(if ctrl { Move::WordLeft } else { Move::Left }, shift),
             VK_RIGHT => t.go(if ctrl { Move::WordRight } else { Move::Right }, shift),
@@ -843,8 +852,12 @@ impl App {
             }
             _ => return false,
         }
-        self.dirty |= topic::EDIT;
-        self.st.drafts[&f].text != before
+        let t = &self.st.drafts[&f];
+        let text_changed = t.text != before;
+        if text_changed || (t.caret, t.anchor, t.preedit.is_some()) != before_cursor {
+            self.dirty |= topic::EDIT;
+        }
+        text_changed
     }
     pub fn ime(&mut self, ime: win::Ime) {
         if self.shown.menu.is_some() {
