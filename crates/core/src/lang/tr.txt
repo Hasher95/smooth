@@ -613,3 +613,7 @@ Invalid API endpoint = Geçersiz API adresi
 Invalid model name = Geçersiz model adı
 Enhanced prompt = İyileştirilmiş istem
 Input preview = Girdi önizlemesi
+Available models = Kullanılabilir modeller
+Loading models… = Modeller yükleniyor…
+No models found = Model bulunamadı
+Fetched from your provider = Sağlayıcınızdan alındı

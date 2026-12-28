@@ -70,6 +70,7 @@ pub enum Msg {
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
     PromptEnhanced(u64, std::result::Result<String, String>),
+    PromptModelsLoaded(u64, (smooth_core::config::PromptProvider, u64, String), std::result::Result<Vec<smooth_core::prompt::ModelOption>, String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -556,5 +557,25 @@ pub fn enhance_prompt(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg
             Err(e) => Err(e.to_string()),
         };
         link.send(Msg::PromptEnhanced(seq, res));
+    });
+}
+
+/// Fetches the list of available models from the active prompt enhancer provider.
+pub fn fetch_prompt_models(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg) {
+    let link = link.clone();
+    let cache_key = smooth_core::prompt::models_cache_key(&cfg);
+    thread("prompt-models", move || {
+        let plan = match smooth_core::prompt::models_request_plan(&cfg) {
+            Ok(p) => p,
+            Err(smooth_core::prompt::PromptError::MissingKey) => return link.send(Msg::PromptModelsLoaded(seq, cache_key, Err(tr("Missing API key").into()))),
+            Err(smooth_core::prompt::PromptError::InvalidEndpoint) => return link.send(Msg::PromptModelsLoaded(seq, cache_key, Err(tr("Invalid API endpoint").into()))),
+            Err(_) => return link.send(Msg::PromptModelsLoaded(seq, cache_key, Err(tr("Invalid model name").into()))),
+        };
+        let headers: Vec<(&str, &str)> = plan.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let res = match os::web::get_json(&plan.url, &headers, plan.allow_loopback_http) {
+            Ok((status, body)) => smooth_core::prompt::parse_models(cfg.provider, status, &body),
+            Err(e) => Err(e.to_string()),
+        };
+        link.send(Msg::PromptModelsLoaded(seq, cache_key, res));
     });
 }

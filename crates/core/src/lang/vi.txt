@@ -614,3 +614,7 @@ Invalid API endpoint = Địa chỉ API không hợp lệ
 Invalid model name = Tên mô hình không hợp lệ
 Enhanced prompt = Prompt đã cải thiện
 Input preview = Xem trước đầu vào
+Available models = Mô hình khả dụng
+Loading models… = Đang tải mô hình…
+No models found = Không tìm thấy mô hình
+Fetched from your provider = Lấy từ nhà cung cấp

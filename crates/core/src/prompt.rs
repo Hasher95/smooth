@@ -3,13 +3,79 @@ use crate::config::{PromptCfg, PromptProvider, PromptStyle, PromptTarget};
 use serde_json::{json, Value};
 
 pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models/";
+pub const GEMINI_MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 
 pub fn default_model(provider: PromptProvider) -> &'static str {
     match provider {
-        PromptProvider::Gemini => "gemini-2.5-flash",
+        PromptProvider::Gemini => "gemini-helium",
         PromptProvider::OpenRouter => "google/gemini-2.5-flash",
         PromptProvider::Custom => "gpt-4o-mini",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelsPlan {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub allow_loopback_http: bool,
+}
+
+/// Derives the OpenAI-compatible `/models` endpoint from a chat completions URL.
+pub fn derive_models_url(endpoint: &str) -> Option<String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() || (!ep.starts_with("https://") && !is_loopback_http(ep)) {
+        return None;
+    }
+    let clean = ep.split(['?', '#']).next().unwrap_or(ep).trim_end_matches('/');
+    for suffix in ["/chat/completions", "/completions", "/responses"] {
+        if let Some(base) = clean.strip_suffix(suffix) {
+            return Some(format!("{base}/models"));
+        }
+    }
+    Some(format!("{clean}/models"))
+}
+
+/// Non-reversible cache key `(provider, hash(api_key), endpoint)` so raw API keys are never duplicated.
+pub fn models_cache_key(cfg: &PromptCfg) -> (PromptProvider, u64, String) {
+    let hash = cfg.active_key().trim().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    (cfg.provider, hash, cfg.endpoint.trim().to_string())
+}
+
+pub fn models_request_plan(cfg: &PromptCfg) -> Result<ModelsPlan, PromptError> {
+    match cfg.provider {
+        PromptProvider::Gemini => {
+            let key = cfg.active_key().trim();
+            if key.is_empty() {
+                return Err(PromptError::MissingKey);
+            }
+            Ok(ModelsPlan { url: GEMINI_MODELS_URL.into(), headers: vec![("x-goog-api-key".into(), key.into())], allow_loopback_http: false })
+        }
+        PromptProvider::OpenRouter => {
+            let key = cfg.active_key().trim();
+            let mut headers = vec![];
+            if !key.is_empty() {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            }
+            Ok(ModelsPlan { url: OPENROUTER_MODELS_URL.into(), headers, allow_loopback_http: false })
+        }
+        PromptProvider::Custom => {
+            let url = derive_models_url(&cfg.endpoint).ok_or(PromptError::InvalidEndpoint)?;
+            let loopback = is_loopback_http(&url);
+            let key = cfg.active_key().trim();
+            let mut headers = vec![];
+            if !key.is_empty() {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            }
+            Ok(ModelsPlan { url, headers, allow_loopback_http: loopback })
+        }
     }
 }
 
@@ -211,6 +277,142 @@ pub fn parse_response(provider: PromptProvider, status: u32, body: &str) -> Resu
     }
 }
 
+fn gemini_rank(id: &str) -> u8 {
+    if id == "gemini-helium" || id.starts_with("gemini-helium-") {
+        0
+    } else if id.starts_with("gemini-4-hydrogen") {
+        1
+    } else if id.starts_with("gemini-4-neon") || id.starts_with("gemini-4-carbon") {
+        2
+    } else if id.starts_with("gemini-3.8") || id.starts_with("gemini-3.6") || id.starts_with("gemini-3.5") || id.starts_with("gemini-3") {
+        3
+    } else if id.starts_with("gemini-2.5") {
+        4
+    } else if id.starts_with("gemini-") {
+        5
+    } else {
+        6
+    }
+}
+
+fn openrouter_rank(id: &str) -> u8 {
+    if id == "openrouter/auto" {
+        0
+    } else if id.starts_with("google/gemini-") {
+        1
+    } else if id.starts_with("anthropic/claude-") {
+        2
+    } else if id.starts_with("openai/gpt-") {
+        3
+    } else if id.starts_with("deepseek/") || id.starts_with("qwen/") || id.starts_with("mistralai/") || id.starts_with("meta-llama/") {
+        4
+    } else {
+        5
+    }
+}
+
+pub fn parse_models(provider: PromptProvider, status: u32, body: &str) -> Result<Vec<ModelOption>, String> {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    if status != 200 {
+        return Err(error_message(status, parsed.as_ref()));
+    }
+    let Some(v) = parsed else {
+        return Err("Invalid JSON response".into());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    match provider {
+        PromptProvider::Gemini => {
+            const SKIP: &[&str] = &["embedding", "imagen", "veo", "tts", "audio", "image", "aqa", "bisection", "robotics", "computer-use", "lyria"];
+            if let Some(arr) = v.get("models").and_then(Value::as_array) {
+                for m in arr {
+                    let can_generate = m.get("supportedGenerationMethods").and_then(Value::as_array).is_some_and(|list| list.iter().any(|x| x.as_str() == Some("generateContent")));
+                    if !can_generate {
+                        continue;
+                    }
+                    let Some(raw_name) = m.get("name").and_then(Value::as_str) else { continue };
+                    let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+                    let lower = id.to_ascii_lowercase();
+                    if id.is_empty() || SKIP.iter().any(|bad| lower.contains(bad)) || !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let label = m.get("displayName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                    out.push(ModelOption { id: id.to_string(), label: label.to_string() });
+                }
+            }
+            out.sort_by(|a, b| {
+                let (ra, rb) = (gemini_rank(&a.id.to_ascii_lowercase()), gemini_rank(&b.id.to_ascii_lowercase()));
+                ra.cmp(&rb).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(&b.id))
+            });
+        }
+        PromptProvider::OpenRouter => {
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                for m in arr {
+                    if let Some(mods) = m.pointer("/architecture/output_modalities").and_then(Value::as_array) {
+                        if !mods.iter().any(|x| x.as_str() == Some("text")) {
+                            continue;
+                        }
+                    }
+                    let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let label = m.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                    out.push(ModelOption { id: id.to_string(), label: label.to_string() });
+                }
+            }
+            out.sort_by(|a, b| {
+                let (al, bl) = (a.id.to_ascii_lowercase(), b.id.to_ascii_lowercase());
+                let (ra, rb) = (openrouter_rank(&al), openrouter_rank(&bl));
+                let (fa, fb) = (!al.ends_with(":free"), !bl.ends_with(":free"));
+                ra.cmp(&rb).then(fa.cmp(&fb)).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(&b.id))
+            });
+        }
+        PromptProvider::Custom => {
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                for m in arr {
+                    let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                    if !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    let label = m.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                    out.push(ModelOption { id: id.to_string(), label: label.to_string() });
+                }
+            }
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+    }
+    Ok(out)
+}
+
+/// Filters `models` by case-insensitive substring on `id` or `label`, putting prefix matches first.
+pub fn filter_models<'a>(models: &'a [ModelOption], query: &str, limit: usize) -> Vec<&'a ModelOption> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.iter().take(limit).collect();
+    }
+    let mut hits: Vec<(u8, &ModelOption)> = models
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.to_ascii_lowercase();
+            let label = m.label.to_ascii_lowercase();
+            if id == q {
+                Some((0, m))
+            } else if id.starts_with(&q) {
+                Some((1, m))
+            } else if id.contains(&q) {
+                Some((2, m))
+            } else if label.contains(&q) {
+                Some((3, m))
+            } else {
+                None
+            }
+        })
+        .collect();
+    hits.sort_by_key(|(rank, _)| *rank);
+    hits.into_iter().take(limit).map(|(_, m)| m).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +438,7 @@ mod tests {
         cfg.gemini_model = "bad/model?x=1".into();
         assert_eq!(request_plan(&cfg, "fix bug"), Err(PromptError::InvalidModel));
 
+        assert_eq!(default_model(PromptProvider::Gemini), "gemini-helium");
         cfg.gemini_model = "gemini-2.5-flash".into();
         let plan = request_plan(&cfg, "fix bug").unwrap();
         assert_eq!(plan.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
@@ -303,5 +506,61 @@ mod tests {
         let claude = system_prompt(PromptTarget::Claude, PromptStyle::Concise);
         assert!(claude.contains("Claude"));
         assert!(claude.contains("concise"));
+    }
+
+    #[test]
+    fn derives_models_url_and_request_plans() {
+        assert_eq!(derive_models_url("https://api.openai.com/v1/chat/completions"), Some("https://api.openai.com/v1/models".into()));
+        assert_eq!(derive_models_url("http://127.0.0.1:1234/v1/chat/completions"), Some("http://127.0.0.1:1234/v1/models".into()));
+        assert_eq!(derive_models_url("https://example.com/v1/"), Some("https://example.com/v1/models".into()));
+        assert_eq!(derive_models_url("http://remote.example.com/v1/chat/completions"), None);
+
+        let mut cfg = PromptCfg::default();
+        assert_eq!(models_request_plan(&cfg), Err(PromptError::MissingKey));
+        cfg.gemini_key = "AIzaSecret".into();
+        let g = models_request_plan(&cfg).unwrap();
+        assert_eq!(g.url, GEMINI_MODELS_URL);
+        assert!(!g.url.contains("AIzaSecret"));
+        assert_eq!(g.headers, vec![("x-goog-api-key".into(), "AIzaSecret".into())]);
+
+        cfg.provider = PromptProvider::OpenRouter;
+        let o = models_request_plan(&cfg).unwrap();
+        assert_eq!(o.url, OPENROUTER_MODELS_URL);
+        assert!(o.headers.is_empty());
+    }
+
+    #[test]
+    fn parses_and_filters_provider_model_lists() {
+        let gem = r#"{"models":[
+            {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/imagen-3.0-generate-002","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-helium","displayName":"Gemini Helium","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-4-neon","displayName":"Gemini 4 Neon","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-2.5-flash-tts","supportedGenerationMethods":["generateContent"]}
+        ]}"#;
+        let g_ids: Vec<_> = parse_models(PromptProvider::Gemini, 200, gem).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(g_ids, vec!["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-2.5-flash"]);
+
+        let or = r#"{"data":[
+            {"id":"vendor/image-gen","name":"Image Gen","architecture":{"output_modalities":["image"]}},
+            {"id":"openai/gpt-4o-mini","name":"OpenAI: GPT-4o mini","architecture":{"output_modalities":["text"]}},
+            {"id":"google/gemini-2.5-flash:free","name":"Google: Gemini 2.5 Flash (free)","architecture":{"output_modalities":["text"]}},
+            {"id":"anthropic/claude-sonnet-4","name":"Anthropic: Claude Sonnet 4","architecture":{"output_modalities":["text"]}},
+            {"id":"openrouter/auto","name":"Auto Router","architecture":{"output_modalities":["text"]}}
+        ]}"#;
+        let o_models = parse_models(PromptProvider::OpenRouter, 200, or).unwrap();
+        let o_ids: Vec<_> = o_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(o_ids, vec!["openrouter/auto", "google/gemini-2.5-flash:free", "anthropic/claude-sonnet-4", "openai/gpt-4o-mini"]);
+
+        let hits: Vec<_> = filter_models(&o_models, "claude", 6).into_iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(hits, vec!["anthropic/claude-sonnet-4"]);
+
+        let custom = r#"{"data":[{"id":"qwen2.5-coder"},{"id":"gemma-3-12b"}]}"#;
+        let c_ids: Vec<_> = parse_models(PromptProvider::Custom, 200, custom).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(c_ids, vec!["gemma-3-12b", "qwen2.5-coder"]);
+
+        assert_eq!(parse_models(PromptProvider::Gemini, 403, r#"{"error":{"message":"Denied"}}"#), Err("Denied".into()));
     }
 }

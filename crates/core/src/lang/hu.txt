@@ -611,3 +611,7 @@ Invalid API endpoint = Érvénytelen API-végpont
 Invalid model name = Érvénytelen modellnév
 Enhanced prompt = Javított prompt
 Input preview = Bemenet előnézete
+Available models = Elérhető modellek
+Loading models… = Modellek betöltése…
+No models found = Nem található modell
+Fetched from your provider = A szolgáltatótól lekérve

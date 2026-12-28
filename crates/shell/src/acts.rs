@@ -260,6 +260,12 @@ impl App {
                 self.set_field(Some(Field::Prompt));
                 self.dirty |= topic::EDIT | topic::VIEW;
             }
+            Act::PromptPickModel(id) => {
+                self.st.drafts.insert(Field::PromptModel, TextBox::new(&id));
+                self.set_field(None);
+                self.set(|c| c.prompt.set_active_model(id));
+            }
+            Act::PromptModelsRefresh => self.refresh_prompt_models(true),
 
             Act::Day(d) => {
                 self.st.day = d;
@@ -659,6 +665,25 @@ impl App {
         self.st.prompt = PromptState::Working(seq);
         self.dirty |= topic::VIEW;
         jobs::enhance_prompt(&self.link, seq, self.st.cfg.prompt.clone(), input);
+    }
+    pub fn refresh_prompt_models(&mut self, force: bool) {
+        let key = smooth_core::prompt::models_cache_key(&self.st.cfg.prompt);
+        if smooth_core::prompt::models_request_plan(&self.st.cfg.prompt).is_err() {
+            self.st.prompt_models_seq += 1;
+            self.st.prompt_models = PromptModels::Idle;
+            self.st.prompt_models_key = None;
+            self.dirty |= topic::VIEW;
+            return;
+        }
+        if !force && self.st.prompt_models_key.as_ref() == Some(&key) && !matches!(self.st.prompt_models, PromptModels::Idle) {
+            return;
+        }
+        self.st.prompt_models_seq += 1;
+        let seq = self.st.prompt_models_seq;
+        self.st.prompt_models = PromptModels::Loading;
+        self.st.prompt_models_key = Some(key);
+        self.dirty |= topic::VIEW;
+        jobs::fetch_prompt_models(&self.link, seq, self.st.cfg.prompt.clone());
     }
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {

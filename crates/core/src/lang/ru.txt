@@ -610,3 +610,7 @@ Invalid API endpoint = Неверный адрес API
 Invalid model name = Неверное имя модели
 Enhanced prompt = Улучшенный промпт
 Input preview = Предпросмотр ввода
+Available models = Доступные модели
+Loading models… = Загрузка моделей…
+No models found = Модели не найдены
+Fetched from your provider = Загружено от провайдера

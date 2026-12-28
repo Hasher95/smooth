@@ -73,6 +73,7 @@ pub enum Menu {
     Tray(Option<u32>, String),
     PromptTarget,
     PromptStyle,
+    PromptModel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +209,8 @@ pub enum Act {
     PromptPaste,
     PromptCopy,
     PromptClear,
+    PromptPickModel(String),
+    PromptModelsRefresh,
     Day(Date),
     Month,
     EventDelete(usize),
@@ -369,6 +372,15 @@ pub enum PromptState {
     Error(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PromptModels {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Vec<smooth_core::prompt::ModelOption>),
+    Error(String),
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -463,6 +475,9 @@ pub struct State {
     pub autostart: bool,
     pub prompt: PromptState,
     pub prompt_seq: u64,
+    pub prompt_models: PromptModels,
+    pub prompt_models_key: Option<(smooth_core::config::PromptProvider, u64, String)>,
+    pub prompt_models_seq: u64,
 }
 
 impl State {
@@ -547,6 +562,9 @@ impl State {
             autostart: false,
             prompt: PromptState::Idle,
             prompt_seq: 0,
+            prompt_models: PromptModels::Idle,
+            prompt_models_key: None,
+            prompt_models_seq: 0,
         }
     }
     pub fn today(&self) -> Date {

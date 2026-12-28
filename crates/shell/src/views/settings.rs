@@ -484,9 +484,45 @@ fn rows(l: &mut List, p: Page) {
                 PromptProvider::Custom => (tr("Optional for local servers"), "sk-…"),
             };
             l.field(tr("API key"), key_sub, Field::PromptKey, key_hint);
-            l.field(tr("Model"), tr("Leave empty for the default model"), Field::PromptModel, smooth_core::prompt::default_model(cfg.prompt.provider));
             if cfg.prompt.provider == PromptProvider::Custom {
                 l.field(tr("Endpoint"), tr("OpenAI-compatible chat completions URL"), Field::PromptEndpoint, "https://…/v1/chat/completions");
+            }
+            match &st.prompt_models {
+                PromptModels::Ready(list) if !list.is_empty() => {
+                    let cur = cfg.prompt.resolved_model();
+                    let w_sel = (l.ui.p.measure(cur, 13.0, 600) + 58.0).clamp(150.0, (l.a.w - 2.0 * ROW_PAD) * 0.44);
+                    let ctl = w_sel + 40.0;
+                    if let Some(q) = l.row(tr("Available models"), tr("Fetched from your provider"), ctl) {
+                        let c = l.ui.c;
+                        let sel = rect(q.right() - w_sel, q.cy() - 16.0, w_sel, 32.0);
+                        l.ui.p.fill(sel, 14.0, c.track);
+                        l.ui.text(cur, rect(sel.x + 14.0, sel.y, (sel.w - 42.0).max(0.0), sel.h), 13.0, 600, c.text);
+                        l.ui.p.icon(g::DOWN, rect(sel.right() - 28.0, sel.y, 18.0, sel.h), 12.0, c.dim);
+                        l.ui.spot(sel, cur, 14.0, Act::Open(What::Menu(Menu::PromptModel))).detail = tr("Available models").into();
+                        let ref_btn = rect(sel.x - 40.0, q.cy() - 16.0, 32.0, 32.0);
+                        l.ui.button(ref_btn, Some(g::REFRESH), "", Kind::Normal, Act::PromptModelsRefresh).tip = Some(tr("Refresh").into());
+                    }
+                }
+                PromptModels::Ready(_) => l.button(tr("Available models"), tr("No models found"), tr("Refresh"), Act::PromptModelsRefresh),
+                PromptModels::Loading => {
+                    l.row(tr("Available models"), tr("Loading models…"), 0.0);
+                }
+                PromptModels::Error(msg) => l.button(tr("Available models"), msg, tr("Refresh"), Act::PromptModelsRefresh),
+                PromptModels::Idle => {
+                    if smooth_core::prompt::models_request_plan(&cfg.prompt).is_ok() {
+                        l.button(tr("Available models"), tr("Fetched from your provider"), tr("Refresh"), Act::PromptModelsRefresh);
+                    }
+                }
+            }
+            l.field(tr("Model"), tr("Leave empty for the default model"), Field::PromptModel, smooth_core::prompt::default_model(cfg.prompt.provider));
+            if let PromptModels::Ready(list) = &st.prompt_models {
+                let q = st.draft(Field::PromptModel).trim();
+                if !q.is_empty() && !list.iter().any(|m| m.id.eq_ignore_ascii_case(q)) {
+                    for m in smooth_core::prompt::filter_models(list, q, 6) {
+                        let sub = if m.label != m.id { m.label.as_str() } else { "" };
+                        l.button(&m.id, sub, tr("Choose"), Act::PromptPickModel(m.id.clone()));
+                    }
+                }
             }
             match cfg.prompt.provider {
                 PromptProvider::Gemini => l.button("Google AI Studio", tr("Create a free personal API key"), tr("Open"), Act::Url("https://aistudio.google.com/apikey".into())),

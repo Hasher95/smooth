@@ -613,3 +613,7 @@ Invalid API endpoint = 無效的 API 位址
 Invalid model name = 無效的模型名稱
 Enhanced prompt = 最佳化後的提示詞
 Input preview = 輸入預覽
+Available models = 可用模型
+Loading models… = 正在載入模型…
+No models found = 找不到模型
+Fetched from your provider = 已從服務商取得

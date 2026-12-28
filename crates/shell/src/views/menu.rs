@@ -171,6 +171,21 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 })
                 .collect()
         }
+        Menu::PromptModel => {
+            let active = st.cfg.prompt.resolved_model();
+            let PromptModels::Ready(list) = &st.prompt_models else { return vec![Some(Item { glyph: QUESTION, label: tr("No models found").into(), act: Act::None, bad: false })] };
+            if list.is_empty() {
+                return vec![Some(Item { glyph: QUESTION, label: tr("No models found").into(), act: Act::None, bad: false })];
+            }
+            let mut picks: Vec<&smooth_core::prompt::ModelOption> = list.iter().take(14).collect();
+            if !picks.iter().any(|m| m.id == active) {
+                if let Some(cur) = list.iter().find(|m| m.id == active) {
+                    picks.pop();
+                    picks.push(cur);
+                }
+            }
+            picks.into_iter().map(|m| i(if m.id == active { g::CHECK } else { NONE }, &m.id, Act::PromptPickModel(m.id.clone()))).collect()
+        }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
             let mut v = vec![

@@ -242,6 +242,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             };
             What::Widget(Island::Prompt)
         }
+        "menu-prompt-model" => {
+            st.prompt_models = PromptModels::Ready(vec![
+                smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into() },
+                smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into() },
+                smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into() },
+                smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into() },
+            ]);
+            What::Menu(Menu::PromptModel)
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
@@ -251,7 +260,18 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "welcome1" => What::Welcome(1),
         "welcome2" => What::Welcome(2),
         _ => match name.split_once('-') {
-            Some(("settings", p)) => What::Settings(page(p)?),
+            Some(("settings", p)) => {
+                if p == "prompt" {
+                    st.cfg.prompt.gemini_key = "AIzaDemo".into();
+                    st.prompt_models = PromptModels::Ready(vec![
+                        smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into() },
+                        smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into() },
+                        smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into() },
+                        smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into() },
+                    ]);
+                }
+                What::Settings(page(p)?)
+            }
             Some(("widget", i)) => What::Widget(island(i)?),
             Some(("pill", mode)) => {
                 if mode != "music" {

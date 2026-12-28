@@ -1233,6 +1233,17 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
+            Msg::PromptModelsLoaded(seq, key, res) => {
+                if seq != self.st.prompt_models_seq {
+                    return;
+                }
+                self.st.prompt_models_key = Some(key);
+                self.st.prompt_models = match res {
+                    Ok(list) => PromptModels::Ready(list),
+                    Err(e) => PromptModels::Error(e),
+                };
+                self.dirty |= topic::VIEW;
+            }
         }
     }
 
@@ -1804,7 +1815,7 @@ impl App {
                 self.later(Tick::Stats, 0);
             }
             What::Widget(Island::Prompt) => self.set_field(Some(Field::Prompt)),
-            What::Settings(_) => {
+            What::Settings(page) => {
                 let c = &self.st.cfg;
                 for (f, t) in [
                     (Field::Name, c.general.name.as_str()),
@@ -1818,6 +1829,9 @@ impl App {
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                if *page == Page::Prompt {
+                    self.refresh_prompt_models(false);
+                }
             }
             _ => {}
         }
@@ -2267,6 +2281,9 @@ impl App {
             self.st.drafts.insert(Field::PromptKey, TextBox::new(now.prompt.active_key()));
             self.st.drafts.insert(Field::PromptModel, TextBox::new(now.prompt.active_model()));
             self.dirty |= topic::EDIT;
+        }
+        if was.prompt.provider != now.prompt.provider || was.prompt.active_key() != now.prompt.active_key() || was.prompt.endpoint != now.prompt.endpoint {
+            self.refresh_prompt_models(false);
         }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);

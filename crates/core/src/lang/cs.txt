@@ -611,3 +611,7 @@ Invalid API endpoint = Neplatná adresa API
 Invalid model name = Neplatný název modelu
 Enhanced prompt = Vylepšený prompt
 Input preview = Náhled zadání
+Available models = Dostupné modely
+Loading models… = Načítání modelů…
+No models found = Žádné modely nenalezeny
+Fetched from your provider = Načteno od poskytovatele

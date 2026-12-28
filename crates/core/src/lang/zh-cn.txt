@@ -613,3 +613,7 @@ Invalid API endpoint = 无效的 API 地址
 Invalid model name = 无效的模型名称
 Enhanced prompt = 优化后的提示词
 Input preview = 输入预览
+Available models = 可用模型
+Loading models… = 正在加载模型…
+No models found = 未找到模型
+Fetched from your provider = 已从服务商获取

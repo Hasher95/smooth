@@ -611,3 +611,7 @@ Invalid API endpoint = Ungültiger API-Endpunkt
 Invalid model name = Ungültiger Modellname
 Enhanced prompt = Verbesserter Prompt
 Input preview = Eingabevorschau
+Available models = Verfügbare Modelle
+Loading models… = Modelle werden geladen…
+No models found = Keine Modelle gefunden
+Fetched from your provider = Von deinem Anbieter geladen

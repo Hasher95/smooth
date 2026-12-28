@@ -30,10 +30,21 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
+/// Sends a JSON `GET` request and returns `(status_code, body_text)` for any HTTP status so callers
+/// can surface API error payloads. Only HTTPS is permitted unless `allow_loopback_http` is set for
+/// a strict loopback host (`localhost`, `127.0.0.1`, `::1`).
+pub fn get_json(url: &str, headers: &[(&str, &str)], allow_loopback_http: bool) -> Result<(u32, String)> {
+    request_json(w!("GET"), url, headers, None, allow_loopback_http)
+}
+
 /// Sends a JSON `POST` request and returns `(status_code, body_text)` for any HTTP status so callers
 /// can surface API error payloads. Only HTTPS is permitted unless `allow_loopback_http` is set for
 /// a strict loopback host (`localhost`, `127.0.0.1`, `::1`).
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str, allow_loopback_http: bool) -> Result<(u32, String)> {
+    request_json(w!("POST"), url, headers, Some(body), allow_loopback_http)
+}
+
+fn request_json(method: PCWSTR, url: &str, headers: &[(&str, &str)], body: Option<&str>, allow_loopback_http: bool) -> Result<(u32, String)> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         if wide.is_empty() {
@@ -52,22 +63,32 @@ pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str, allow_loopback
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
         let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 5000, 10_000, 15_000, 45_000)?;
+        WinHttpSetTimeouts(s.0, 5000, 10_000, 15_000, if body.is_some() { 45_000 } else { 20_000 })?;
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
         let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("POST"), &path, None, None, std::ptr::null(), flags))?;
-        let mut hdr = String::from("Content-Type: application/json; charset=utf-8\r\n");
+        let r = Handle::new(WinHttpOpenRequest(c.0, method, &path, None, None, std::ptr::null(), flags))?;
+        let mut hdr = String::new();
+        if body.is_some() {
+            hdr.push_str("Content-Type: application/json; charset=utf-8\r\n");
+        }
         for &(k, v) in headers {
             hdr.push_str(k);
             hdr.push_str(": ");
             hdr.push_str(v);
             hdr.push_str("\r\n");
         }
-        let hdr_w: Vec<u16> = hdr.encode_utf16().collect();
-        WinHttpAddRequestHeaders(r.0, &hdr_w, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)?;
-        let bytes = body.as_bytes();
-        let len = u32::try_from(bytes.len()).map_err(|_| Error::from(E_INVALIDARG))?;
-        WinHttpSendRequest(r.0, None, Some(bytes.as_ptr() as *const c_void), len, len, 0)?;
+        if !hdr.is_empty() {
+            let hdr_w: Vec<u16> = hdr.encode_utf16().collect();
+            WinHttpAddRequestHeaders(r.0, &hdr_w, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)?;
+        }
+        match body {
+            Some(b) => {
+                let bytes = b.as_bytes();
+                let len = u32::try_from(bytes.len()).map_err(|_| Error::from(E_INVALIDARG))?;
+                WinHttpSendRequest(r.0, None, Some(bytes.as_ptr() as *const c_void), len, len, 0)?;
+            }
+            None => WinHttpSendRequest(r.0, None, None, 0, 0, 0)?,
+        }
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
@@ -194,5 +215,7 @@ mod tests {
         assert!(post_json("http://example.com/v1/chat/completions", &[], "{}", true).is_err());
         assert!(post_json("http://127.0.0.1:1234/v1/chat/completions", &[], "{}", false).is_err());
         assert!(post_json("", &[], "{}", true).is_err());
+        assert!(get_json("http://example.com/v1/models", &[], true).is_err());
+        assert!(get_json("http://127.0.0.1:1234/v1/models", &[], false).is_err());
     }
 }
