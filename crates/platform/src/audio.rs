@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -144,9 +144,8 @@ fn devices(e: &IMMDeviceEnumerator) -> Result<Vec<Device>> {
 }
 
 type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
-fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
+fn controls_of(m: &IAudioSessionManager2) -> Result<Vec<Control>> {
     unsafe {
-        let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
         let l = m.GetSessionEnumerator()?;
         let mut out = vec![];
         for i in 0..l.GetCount()? {
@@ -163,6 +162,13 @@ fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
         }
         Ok(out)
     }
+}
+fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
+    let m: IAudioSessionManager2 = unsafe { d.Activate(CLSCTX_ALL, None)? };
+    controls_of(&m)
+}
+fn is_access_denied(err: &Error) -> bool {
+    err.code() == E_ACCESSDENIED
 }
 fn sessions(d: &IMMDevice) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
@@ -185,11 +191,13 @@ pub struct Ears {
     listener: ComObject<Listener>,
     /// Our event subscriptions. Must be kept alive, and renewed on each call to `recording`.
     held: Vec<(IAudioSessionManager2, Vec<Control>)>,
+    /// Stop touching capture endpoints after Windows or security software denies access.
+    denied: bool,
 }
 impl Ears {
     /// `changed` is called on other threads and must return at once. After it, ask `recording` again.
     pub fn new(changed: impl Fn() + 'static) -> Result<Ears> {
-        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![] };
+        let ears = Ears { e: enumerator()?, listener: ComObject::new(Listener(Box::new(changed))), held: vec![], denied: false };
         unsafe { ears.e.RegisterEndpointNotificationCallback(&ears.listener.to_interface::<IMMNotificationClient>())? };
         Ok(ears)
     }
@@ -202,15 +210,28 @@ impl Ears {
                 let _ = m.UnregisterSessionNotification(&on_new);
                 list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
             }
+            if self.denied {
+                return out;
+            }
             let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
             for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
-                let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let m = match d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    Ok(m) => m,
+                    Err(e) if is_access_denied(&e) => {
+                        self.denied = true;
+                        return out;
+                    }
+                    Err(_) => continue,
+                };
                 let _ = m.RegisterSessionNotification(&on_new);
-                // Looks unused, but Windows only reports new sessions after we've counted the existing ones...
-                let _ = m.GetSessionEnumerator().and_then(|l| l.GetCount());
-                let list = controls(&d).unwrap_or_default();
-                list.iter().for_each(|c| drop(c.0.RegisterAudioSessionNotification(&on_state)));
-                out.extend(sessions(&d).into_iter().filter(|s| s.playing && !s.exe.is_empty()).map(|s| s.exe));
+                // Enumerating right after registering also tells Windows to report new sessions.
+                let list = controls_of(&m).unwrap_or_default();
+                for (c, _, exe) in &list {
+                    let _ = c.RegisterAudioSessionNotification(&on_state);
+                    if !exe.is_empty() && c.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
+                        out.push(exe.clone());
+                    }
+                }
                 self.held.push((m, list));
             }
         }
@@ -572,6 +593,12 @@ mod tests {
         let mut d = Dance::default();
         let v = (0..90).filter_map(|_| d.step([-55.0; BANDS])).last().unwrap();
         assert!(v[0] < 0.3, "{v:?}");
+    }
+    #[test]
+    fn recognizes_access_denied_for_capture_endpoints() {
+        assert!(is_access_denied(&Error::from_hresult(E_ACCESSDENIED)));
+        assert!(!is_access_denied(&Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
+        assert!(!is_access_denied(&Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL)));
     }
     #[test]
     fn the_player_decides_which_output() {

@@ -14,6 +14,7 @@ pub struct InUse {
     pub camera: Vec<String>,
 }
 const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+const WEBCAM: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
 
 fn children(path: &str) -> Vec<String> {
     unsafe {
@@ -55,36 +56,49 @@ fn using(what: &str) -> Vec<String> {
     out
 }
 
+fn refresh_targets(initial: bool, woke_registry: bool, woke_mic: bool) -> (bool, bool) {
+    (initial || woke_registry, initial || woke_mic)
+}
+
 /// Reports now and on every change - sleeps in between.
 pub fn watch(post: Post<InUse>) {
     crate::util::thread("privacy", move || unsafe {
         let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(WEBCAM), None, KEY_NOTIFY | KEY_READ, &mut k).is_err()
+            && RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), None, KEY_NOTIFY | KEY_READ, &mut k).is_err()
+        {
             return;
         }
         let (Ok(e), Ok(mic)) = (CreateEventW(None, false, false, None), CreateEventW(None, false, false, None)) else { return };
         // Not every version of Windows writes down who uses the microphone, so we check the sound system.
         let mut ears = Ears::new(move || drop(SetEvent(mic))).ok();
         let mut last = InUse::default();
-        let mut written = true;
+        let mut now = InUse::default();
+        let (mut initial, mut woke_registry, mut woke_mic) = (true, false, false);
         loop {
-            if written && RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_err() {
+            if (initial || woke_registry) && RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_err() {
                 return;
             }
-            let mut now = InUse { microphone: ears.as_mut().map(|e| e.recording()).unwrap_or_default(), camera: using("webcam") };
-            // Windows' own parts are not worth an alert.
-            for v in [&mut now.microphone, &mut now.camera] {
-                v.retain(|p| !p.to_lowercase().contains("\\windows\\system32\\"));
+            let (check_cam, check_mic) = refresh_targets(initial, woke_registry, woke_mic);
+            if check_cam {
+                now.camera = using("webcam");
+                now.camera.retain(|p| !p.to_lowercase().contains("\\windows\\system32\\"));
+            }
+            if check_mic {
+                now.microphone = ears.as_mut().map(|e| e.recording()).unwrap_or_default();
+                now.microphone.retain(|p| !p.to_lowercase().contains("\\windows\\system32\\"));
             }
             if now != last {
                 last = now.clone();
-                post(now);
+                post(now.clone());
             }
             let woke = WaitForMultipleObjects(&[e, mic], false, INFINITE);
             if woke == WAIT_FAILED {
                 return;
             }
-            written = woke == WAIT_OBJECT_0;
+            initial = false;
+            woke_registry = woke == WAIT_OBJECT_0;
+            woke_mic = woke == WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
         }
     });
 }
@@ -93,6 +107,13 @@ pub fn watch(post: Post<InUse>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wakeups_refresh_only_their_own_source() {
+        assert_eq!(refresh_targets(true, false, false), (true, true));
+        assert_eq!(refresh_targets(false, true, false), (true, false));
+        assert_eq!(refresh_targets(false, false, true), (false, true));
+        assert_eq!(refresh_targets(false, false, false), (false, false));
+    }
     #[test]
     fn what_was_open_before_the_start_is_not_in_use() {
         assert!(open(Some(200), Some(0), 100));
