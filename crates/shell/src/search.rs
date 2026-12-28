@@ -15,6 +15,8 @@ const PAGES: &[(&str, &str, char)] = &[
     ("Wallpaper", "ms-settings:personalization-background", g::PICTURE),
     ("Colours", "ms-settings:personalization-colors", g::BRUSH),
     ("Installed apps", "ms-settings:appsfeatures", g::APPS),
+    ("Optional features", "ms-settings:optionalfeatures", g::APPS),
+    ("Windows features", "optionalfeatures.exe", g::APPS),
     ("Default apps", "ms-settings:defaultapps", g::APPS),
     ("Startup apps", "ms-settings:startupapps", g::APPS),
     ("Windows Update", "ms-settings:windowsupdate", g::RESTART),
@@ -248,6 +250,17 @@ mod tests {
     #[test]
     fn the_web_is_always_an_option() {
         assert!(results(&state(), "zzzz").iter().any(|h| matches!(&h.act, Act::Url(u) if u.contains("zzzz"))));
+    }
+    #[test]
+    fn optional_and_windows_features_are_searchable() {
+        let st = state();
+        for q in ["optional features", "optionalfeatures"] {
+            assert!(results(&st, q).iter().any(|h| matches!(&h.act, Act::Url(u) if u == "ms-settings:optionalfeatures")), "{q}");
+        }
+        assert!(results(&st, "windows features").iter().any(|h| matches!(&h.act, Act::Url(u) if u == "optionalfeatures.exe")));
+        let both = results(&st, "features");
+        assert!(both.iter().any(|h| matches!(&h.act, Act::Url(u) if u == "ms-settings:optionalfeatures")));
+        assert!(both.iter().any(|h| matches!(&h.act, Act::Url(u) if u == "optionalfeatures.exe")));
     }
     #[test]
     fn refresh_drops_uninstalled_apps_and_keeps_files() {
