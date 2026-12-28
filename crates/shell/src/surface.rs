@@ -6,7 +6,7 @@ use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
 use smooth_compose::play;
-use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
+use smooth_compose::{Gfx, Glass, GlassStyle, Layer, ShadowKind, Shape};
 use smooth_core::color::Color;
 use smooth_core::config::Edge;
 use smooth_core::{rect, Rect};
@@ -789,6 +789,14 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+fn shadow_kind(w: &What) -> ShadowKind {
+    match w {
+        What::Island(_) => ShadowKind::Island,
+        What::Menu(_) | What::Carried(_) | What::Tip(_) => ShadowKind::Compact,
+        _ => ShadowKind::Panel,
+    }
+}
+
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
@@ -796,7 +804,7 @@ impl Surface {
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal)?;
+        glass.style(style, &cx.st.pal, shadow_kind(what))?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -857,7 +865,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        self.glass.style(style, &cx.st.pal, shadow_kind(&self.what))?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

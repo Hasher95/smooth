@@ -37,41 +37,84 @@ pub enum Backdrop {
     Solid,
 }
 
+/// One drop-shadow preset: nine-grid brush, reach and vertical drop, in physical pixels.
+#[derive(Clone)]
+pub struct Shadow {
+    pub brush: CompositionNineGridBrush,
+    pub reach: f32,
+    pub drop: f32,
+}
+
+impl Shadow {
+    fn new(gfx: &Rc<Gfx>, reach: f32, corner: f32, drop: f32, strength: f32) -> Result<Shadow> {
+        let left_right = reach + corner;
+        let top_bot = reach + drop + corner;
+        let w = (left_right * 2.0).round() as u32 + 2;
+        let h = (top_bot * 2.0).round() as u32 + 2;
+        let px = shadow_pixels(w, h, reach, corner, drop, strength);
+        let layer = gfx.layer()?;
+        layer.paint(w as f32, h as f32, 1.0, |p| p.raw(w, h, &px))?;
+        layer.stretch()?;
+        let brush = gfx.compositor.CreateNineGridBrush()?;
+        brush.SetLeftInset(left_right)?;
+        brush.SetRightInset(left_right)?;
+        brush.SetTopInset(top_bot)?;
+        brush.SetBottomInset(top_bot)?;
+        brush.SetSource(layer.brush())?;
+        Ok(Shadow { brush, reach, drop })
+    }
+}
+
+/// Which drop-shadow preset a glass surface uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowKind {
+    Panel,
+    Island,
+    Compact,
+}
+
 pub struct GlassStyle {
     pub backdrop: Backdrop,
-    pub shadow: CompositionNineGridBrush,
-    pub shadow_reach: f32,
+    pub scale: f32,
+    /// Floating panels and sheets (radius 24–28).
+    pub shadow: Shadow,
+    /// Tighter, subtler shadow for bar islands (radius 20–23).
+    pub close: Shadow,
+    /// Smaller-corner shadow for menus, carried previews and tooltips (radius 11–18).
+    pub compact: Shadow,
 }
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
-        let inset = reach + corner;
-        let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
-        let layer = gfx.layer()?;
-        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
-        layer.stretch()?;
-        let nine = gfx.compositor.CreateNineGridBrush()?;
-        nine.SetInsets(inset)?;
-        nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        let shadow = Shadow::new(gfx, (18.0 * scale).round(), (24.0 * scale).round(), (2.0 * scale).round(), strength * 0.76)?;
+        let close = Shadow::new(gfx, (14.0 * scale).round(), (20.0 * scale).round(), (1.5 * scale).round(), strength * 0.64)?;
+        let compact = Shadow::new(gfx, (14.0 * scale).round(), (11.0 * scale).round(), (1.5 * scale).round(), strength * 0.68)?;
+        Ok(GlassStyle { backdrop, scale, shadow, close, compact })
     }
 }
 
-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
-    let half = n as f32 / 2.0;
-    let edge = half - reach;
-    let mut out = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
-            let (qx, qy) = (px - edge + corner, py - edge + corner);
-            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-            // A wide soft fall-off plus a tight contact shadow.
-            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+fn rounded_box_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+    let (hx, hy) = ((x1 - x0) * 0.5, (y1 - y0) * 0.5);
+    let (qx, qy) = ((px - cx).abs() - hx + r, (py - cy).abs() - hy + r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn shadow_pixels(w: u32, h: u32, reach: f32, corner: f32, drop: f32, strength: f32) -> Vec<u8> {
+    let (wf, hf) = (w as f32, h as f32);
+    let (gx0, gx1, gy0, gy1) = (reach, wf - reach, reach, hf - reach - drop);
+    let (sx0, sx1, sy0, sy1) = (reach, wf - reach, reach + drop, hf - reach);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d_glass = rounded_box_sdf(px, py, gx0, gy0, gx1, gy1, corner);
+            let d_shadow = rounded_box_sdf(px, py, sx0, sy0, sx1, sy1, corner);
+            // Strictly punch out the interior and anti-aliased edge so transparent glass stays crystal clean.
+            let outside = (d_glass - 0.25).clamp(0.0, 1.0);
+            let soft = (1.0 - (d_shadow / reach).clamp(0.0, 1.0)).powi(3) * 0.62;
+            let near = (1.0 - (d_shadow / (reach * 0.38)).clamp(0.0, 1.0)).powi(2) * 0.14;
+            let a = ((soft + near) * outside * strength).clamp(0.0, 1.0);
             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
     }
@@ -201,7 +244,7 @@ impl Glass {
         Ok(x)
     }
 
-    pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+    pub fn style(&self, s: &GlassStyle, p: &Palette, kind: ShadowKind) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
@@ -223,7 +266,7 @@ impl Glass {
             let live = matches!(s.backdrop, Backdrop::Live);
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
+                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, 20.0 * s.scale))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
@@ -254,10 +297,19 @@ impl Glass {
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
-        self.shadow.SetBrush(&s.shadow)?;
-        let r = s.shadow_reach;
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
-        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+        let sh = match kind {
+            ShadowKind::Panel => &s.shadow,
+            ShadowKind::Island => &s.close,
+            ShadowKind::Compact => &s.compact,
+        };
+        self.set_shadow(sh)
+    }
+
+    pub fn set_shadow(&self, s: &Shadow) -> Result<()> {
+        self.shadow.SetBrush(&s.brush)?;
+        let (r, d) = (s.reach, s.drop);
+        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r}, 0)")))?)?;
+        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0 + d)))?)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -495,4 +547,46 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alpha_at(px: &[u8], w: u32, x: u32, y: u32) -> u8 {
+        px[((y * w + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn shadow_pixels_is_strictly_zero_inside_glass_and_at_edges() {
+        for (reach, corner, drop, strength) in [(18.0f32, 24.0f32, 2.0f32, 0.76f32), (14.0, 20.0, 1.5, 0.64), (14.0, 11.0, 1.5, 0.68)] {
+            let lr = reach + corner;
+            let tb = reach + drop + corner;
+            let w = (lr * 2.0).round() as u32 + 2;
+            let h = (tb * 2.0).round() as u32 + 2;
+            let px = shadow_pixels(w, h, reach, corner, drop, strength);
+
+            let (gx0, gx1, gy0, gy1) = (reach, w as f32 - reach, reach, h as f32 - reach - drop);
+            for y in 0..h {
+                for x in 0..w {
+                    let a = alpha_at(&px, w, x, y);
+                    if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                        assert_eq!(a, 0, "outer border pixel ({x}, {y}) must be transparent");
+                    }
+                    let d_glass = rounded_box_sdf(x as f32 + 0.5, y as f32 + 0.5, gx0, gy0, gx1, gy1, corner);
+                    if d_glass <= 0.0 {
+                        assert_eq!(a, 0, "interior pixel ({x}, {y}) with d_glass={d_glass} must be 0");
+                    }
+                }
+            }
+            // Outside pixels directly beneath the bottom edge carry visible soft shadow.
+            let mid_x = w / 2;
+            let below_y = (gy1 + 2.0) as u32;
+            assert!(alpha_at(&px, w, mid_x, below_y) > 0, "expected positive shadow outside glass bottom");
+
+            // Weaker strength yields strictly softer shadow.
+            let softer = shadow_pixels(w, h, reach, corner, drop, strength * 0.4);
+            assert!(alpha_at(&softer, w, mid_x, below_y) < alpha_at(&px, w, mid_x, below_y));
+        }
+    }
 }
