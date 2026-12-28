@@ -617,3 +617,7 @@ Available models = Kullanılabilir modeller
 Loading models… = Modeller yükleniyor…
 No models found = Model bulunamadı
 Fetched from your provider = Sağlayıcınızdan alındı
+Total = Toplam
+API spend = API maliyeti
+No requests yet = Henüz istek yok
+Reset = Sıfırla

@@ -246,9 +246,9 @@ impl App {
                 }
             }
             Act::PromptCopy => {
-                if let PromptState::Done { text, .. } = self.st.prompt.clone() {
+                if let PromptState::Done { text, usage, .. } = self.st.prompt.clone() {
                     if self.copy(&text) {
-                        self.st.prompt = PromptState::Done { text, copied: true };
+                        self.st.prompt = PromptState::Done { text, copied: true, usage };
                         self.dirty |= topic::VIEW;
                     }
                 }
@@ -266,6 +266,12 @@ impl App {
                 self.set(|c| c.prompt.set_active_model(id));
             }
             Act::PromptModelsRefresh => self.refresh_prompt_models(true),
+            Act::PromptResetSpend => {
+                self.st.prompt_spend.reset();
+                self.unsaved.prompt_spend = true;
+                self.after(Tick::Save, 500);
+                self.dirty |= topic::VIEW;
+            }
 
             Act::Day(d) => {
                 self.st.day = d;
@@ -664,7 +670,14 @@ impl App {
         let seq = self.st.prompt_seq;
         self.st.prompt = PromptState::Working(seq);
         self.dirty |= topic::VIEW;
-        jobs::enhance_prompt(&self.link, seq, self.st.cfg.prompt.clone(), input);
+        let model_pricing = match &self.st.prompt_models {
+            PromptModels::Ready(list) => {
+                let model = self.st.cfg.prompt.resolved_model();
+                list.iter().find(|m| m.id.eq_ignore_ascii_case(model)).and_then(|m| m.pricing)
+            }
+            _ => None,
+        };
+        jobs::enhance_prompt(&self.link, seq, self.st.cfg.prompt.clone(), input, model_pricing);
     }
     pub fn refresh_prompt_models(&mut self, force: bool) {
         let key = smooth_core::prompt::models_cache_key(&self.st.cfg.prompt);

@@ -236,18 +236,31 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "widget-prompt-done" => {
             st.cfg.prompt.gemini_key = "AIzaDemo".into();
             st.drafts.insert(Field::Prompt, TextBox::new("fix the shadow rendering bug on transparent panels and check the tests"));
+            st.prompt_spend = smooth_core::prompt::PromptSpend {
+                total_requests: 17,
+                priced_requests: 17,
+                total_input_tokens: 3400,
+                total_output_tokens: 4100,
+                total_thoughts_tokens: 2800,
+                total_cost_usd: 0.058,
+                today_day: st.today().days(),
+                today_requests: 4,
+                today_cost_usd: 0.0142,
+                has_estimated: true,
+            };
             st.prompt = PromptState::Done {
                 text: "Inspect the transparent glass shadow rendering code in `crates/compose/src/glass.rs`.\n\nObjective:\n- Identify why dark halos appear behind transparent panels.\n- Apply the minimal safe fix so the interior stays fully transparent.\n- Add or update unit tests and run the workspace test suite.".into(),
                 copied: false,
+                usage: Some(smooth_core::prompt::PromptUsage { input_tokens: 185, output_tokens: 240, thoughts_tokens: 310, cost_usd: Some(0.0044), estimated: true }),
             };
             What::Widget(Island::Prompt)
         }
         "menu-prompt-model" => {
             st.prompt_models = PromptModels::Ready(vec![
-                smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into() },
-                smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into() },
-                smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into() },
-                smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into() },
+                smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into(), pricing: None },
+                smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into(), pricing: None },
+                smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), pricing: None },
+                smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into(), pricing: None },
             ]);
             What::Menu(Menu::PromptModel)
         }
@@ -263,11 +276,23 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             Some(("settings", p)) => {
                 if p == "prompt" {
                     st.cfg.prompt.gemini_key = "AIzaDemo".into();
+                    st.prompt_spend = smooth_core::prompt::PromptSpend {
+                        total_requests: 17,
+                        priced_requests: 17,
+                        total_input_tokens: 3400,
+                        total_output_tokens: 4100,
+                        total_thoughts_tokens: 2800,
+                        total_cost_usd: 0.058,
+                        today_day: st.today().days(),
+                        today_requests: 4,
+                        today_cost_usd: 0.0142,
+                        has_estimated: true,
+                    };
                     st.prompt_models = PromptModels::Ready(vec![
-                        smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into() },
-                        smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into() },
-                        smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into() },
-                        smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into() },
+                        smooth_core::prompt::ModelOption { id: "gemini-helium".into(), label: "Gemini Helium".into(), pricing: None },
+                        smooth_core::prompt::ModelOption { id: "gemini-4-hydrogen".into(), label: "Gemini 4 Hydrogen".into(), pricing: None },
+                        smooth_core::prompt::ModelOption { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), pricing: None },
+                        smooth_core::prompt::ModelOption { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into(), pricing: None },
                     ]);
                 }
                 What::Settings(page(p)?)

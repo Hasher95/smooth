@@ -69,7 +69,7 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
-    PromptEnhanced(u64, std::result::Result<String, String>),
+    PromptEnhanced(u64, std::result::Result<smooth_core::prompt::PromptResult, String>),
     PromptModelsLoaded(u64, (smooth_core::config::PromptProvider, u64, String), std::result::Result<Vec<smooth_core::prompt::ModelOption>, String>),
 }
 
@@ -541,7 +541,7 @@ pub fn choose_icon(link: &Link, id: String) {
 }
 
 /// Calls the configured prompt enhancer API on a background thread.
-pub fn enhance_prompt(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg, input: String) {
+pub fn enhance_prompt(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg, input: String, model_pricing: Option<(f64, f64)>) {
     let link = link.clone();
     thread("prompt", move || {
         let plan = match smooth_core::prompt::request_plan(&cfg, &input) {
@@ -553,7 +553,7 @@ pub fn enhance_prompt(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg
         };
         let headers: Vec<(&str, &str)> = plan.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let res = match os::web::post_json(&plan.url, &headers, &plan.body, plan.allow_loopback_http) {
-            Ok((status, body)) => smooth_core::prompt::parse_response(cfg.provider, status, &body),
+            Ok((status, body)) => smooth_core::prompt::parse_response(cfg.provider, cfg.resolved_model(), model_pricing, plan.allow_loopback_http, status, &body),
             Err(e) => Err(e.to_string()),
         };
         link.send(Msg::PromptEnhanced(seq, res));

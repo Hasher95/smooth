@@ -537,6 +537,27 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Copy result automatically"), tr("Puts the enhanced prompt straight into your clipboard"), cfg.prompt.auto_copy, |c| c.prompt.auto_copy ^= true);
             let on = cfg.bar.order.contains(&Island::Prompt);
             l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Prompt) } else { c.bar.order.push(Island::Prompt) })));
+            if st.prompt_spend.total_requests == 0 {
+                l.row(tr("API spend"), tr("No requests yet"), 0.0);
+            } else {
+                let spend = &st.prompt_spend;
+                let summary = if spend.priced_requests > 0 {
+                    let (trq, tc) = spend.today(st.today().days());
+                    let est = spend.has_estimated;
+                    format!(
+                        "{}: {} ({}) · {}: {} ({})",
+                        tr("Today"),
+                        smooth_core::prompt::format_usd(tc, est),
+                        trq,
+                        tr("Total"),
+                        smooth_core::prompt::format_usd(spend.total_cost_usd, est),
+                        spend.total_requests
+                    )
+                } else {
+                    format!("{}: {} tok ({})", tr("Total"), spend.total_tokens(), spend.total_requests)
+                };
+                l.button(tr("API spend"), &summary, tr("Reset"), Act::PromptResetSpend);
+            }
             l.note(tr("Your API key stays in your local settings file and is only sent to the provider you chose."));
         }
         Page::Feeds => {

@@ -615,3 +615,7 @@ Available models = Elérhető modellek
 Loading models… = Modellek betöltése…
 No models found = Nem található modell
 Fetched from your provider = A szolgáltatótól lekérve
+Total = Összesen
+API spend = API-költés
+No requests yet = Még nincs kérés
+Reset = Visszaállítás

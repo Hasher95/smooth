@@ -617,3 +617,7 @@ Available models = 利用可能なモデル
 Loading models… = モデルを読み込み中…
 No models found = モデルが見つかりません
 Fetched from your provider = プロバイダーから取得
+Total = 合計
+API spend = API利用額
+No requests yet = まだリクエストはありません
+Reset = リセット

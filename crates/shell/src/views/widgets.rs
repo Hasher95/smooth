@@ -624,6 +624,25 @@ fn prompt(ui: &mut Ui, mut a: Rect) {
     ui.button(act_row, Some(g::EDIT), enhance_label, Kind::Primary, if busy { Act::None } else { Act::PromptEnhance });
     a.cut_top(12.0);
 
+    // Spend strip at the very bottom when at least one request has been recorded.
+    if st.prompt_spend.total_requests > 0 {
+        let mut strip = a.cut_bottom(18.0);
+        a.cut_bottom(8.0);
+        let spend = &st.prompt_spend;
+        if spend.priced_requests > 0 {
+            let (today_reqs, today_cost) = spend.today(st.today().days());
+            let est = spend.has_estimated;
+            let left = format!("{}: {} ({})", tr("Today"), smooth_core::prompt::format_usd(today_cost, est), today_reqs);
+            let right = format!("{}: {} ({})", tr("Total"), smooth_core::prompt::format_usd(spend.total_cost_usd, est), spend.total_requests);
+            let rw = (ui.p.measure(&right, 11.5, 400) + 4.0).min(strip.w * 0.55);
+            ui.right(&right, strip.cut_right(rw), 11.5, 400, c.dim);
+            ui.text(&left, strip, 11.5, 400, c.dim);
+        } else {
+            let left = format!("{}: {} tok ({})", tr("Total"), spend.total_tokens(), spend.total_requests);
+            ui.text(&left, strip, 11.5, 400, c.dim);
+        }
+    }
+
     // Footer actions depending on state.
     if let PromptState::Done { copied, .. } = &st.prompt {
         let foot = a.cut_bottom(34.0);
@@ -642,8 +661,9 @@ fn prompt(ui: &mut Ui, mut a: Rect) {
     let body_w = (a.w - 28.0).max(60.0);
     let draft = st.draft(Field::Prompt);
     match &st.prompt {
-        PromptState::Done { text, .. } => {
-            let h = ui.p.shared().measure(text, 13.0, 400, Some(body_w)).1 + 52.0;
+        PromptState::Done { text, usage, .. } => {
+            let extra = if prompt_meta_stacked(ui, body_w, usage.as_ref()).1 { 16.0 } else { 0.0 };
+            let h = ui.p.shared().measure(text, 13.0, 400, Some(body_w)).1 + 52.0 + extra;
             ui.out.body = Some((a, h.max(a.h)));
         }
         PromptState::Error(msg) => {
@@ -665,6 +685,14 @@ fn prompt(ui: &mut Ui, mut a: Rect) {
     }
 }
 
+fn prompt_meta_stacked(ui: &Ui, hdr_w: f32, usage: Option<&smooth_core::prompt::PromptUsage>) -> (Option<String>, bool) {
+    let Some(meta) = usage.map(smooth_core::prompt::format_usage) else { return (None, false) };
+    let mw = ui.p.measure(&meta, 11.5, 400) + 2.0;
+    let tw = ui.p.measure(tr("Enhanced prompt"), 12.0, 600) + 8.0;
+    let stacked = tw + mw > hdr_w;
+    (Some(meta), stacked)
+}
+
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let c = ui.c;
@@ -680,12 +708,27 @@ pub fn body(ui: &mut Ui, w: &What) {
     if *w == What::Widget(Island::Prompt) {
         let pad_w = (a.w - 28.0).max(60.0);
         match &st.prompt {
-            PromptState::Done { text, .. } => {
+            PromptState::Done { text, usage, .. } => {
+                let (meta, stacked) = prompt_meta_stacked(ui, pad_w, usage.as_ref());
+                let extra = if stacked { 16.0 } else { 0.0 };
                 let th = ui.p.shared().measure(text, 13.0, 400, Some(pad_w)).1;
-                let card = a.cut_top((th + 50.0).min(a.h));
+                let card = a.cut_top((th + 50.0 + extra).min(a.h));
                 ui.card(card);
                 let mut q = card.inset(14.0, 12.0);
-                ui.text(tr("Enhanced prompt"), q.cut_top(20.0), 12.0, 600, c.accent);
+                let mut hdr = q.cut_top(20.0);
+                let title_text = tr("Enhanced prompt");
+                if let Some(m) = meta.as_deref() {
+                    if stacked {
+                        ui.text(title_text, hdr, 12.0, 600, c.accent);
+                        ui.text(m, q.cut_top(16.0), 11.5, 400, c.dim);
+                    } else {
+                        let mw = ui.p.measure(m, 11.5, 400) + 2.0;
+                        ui.right(m, hdr.cut_right(mw), 11.5, 400, c.dim);
+                        ui.text(title_text, hdr, 12.0, 600, c.accent);
+                    }
+                } else {
+                    ui.text(title_text, hdr, 12.0, 600, c.accent);
+                }
                 q.cut_top(6.0);
                 ui.para(text, q, 13.0, c.text);
             }

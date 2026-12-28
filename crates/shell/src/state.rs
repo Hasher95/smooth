@@ -211,6 +211,7 @@ pub enum Act {
     PromptClear,
     PromptPickModel(String),
     PromptModelsRefresh,
+    PromptResetSpend,
     Day(Date),
     Month,
     EventDelete(usize),
@@ -368,6 +369,7 @@ pub enum PromptState {
     Done {
         text: String,
         copied: bool,
+        usage: Option<smooth_core::prompt::PromptUsage>,
     },
     Error(String),
 }
@@ -478,6 +480,7 @@ pub struct State {
     pub prompt_models: PromptModels,
     pub prompt_models_key: Option<(smooth_core::config::PromptProvider, u64, String)>,
     pub prompt_models_seq: u64,
+    pub prompt_spend: smooth_core::prompt::PromptSpend,
 }
 
 impl State {
@@ -565,6 +568,7 @@ impl State {
             prompt_models: PromptModels::Idle,
             prompt_models_key: None,
             prompt_models_seq: 0,
+            prompt_spend: Default::default(),
         }
     }
     pub fn today(&self) -> Date {

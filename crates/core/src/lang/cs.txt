@@ -615,3 +615,7 @@ Available models = Dostupné modely
 Loading models… = Načítání modelů…
 No models found = Žádné modely nenalezeny
 Fetched from your provider = Načteno od poskytovatele
+Total = Celkem
+API spend = Útrata API
+No requests yet = Zatím žádné požadavky
+Reset = Obnovit

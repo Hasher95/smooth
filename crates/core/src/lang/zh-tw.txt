@@ -617,3 +617,7 @@ Available models = 可用模型
 Loading models… = 正在載入模型…
 No models found = 找不到模型
 Fetched from your provider = 已從服務商取得
+Total = 總計
+API spend = API 花費
+No requests yet = 尚無請求
+Reset = 重設

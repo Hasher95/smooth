@@ -614,3 +614,7 @@ Available models = Modelli disponibili
 Loading models… = Caricamento modelli…
 No models found = Nessun modello trovato
 Fetched from your provider = Recuperati dal fornitore
+Total = Totale
+API spend = Costo API
+No requests yet = Ancora nessuna richiesta
+Reset = Reimposta
