@@ -115,7 +115,7 @@ impl TextBox {
         let clean = Self::clean_line(s);
         let (a, b) = self.selection();
         // Nothing that is typed here is longer; a whole log pasted by mistake is.
-        const MOST: usize = 2000;
+        const MOST: usize = 4000;
         let clean: String = clean.chars().take(MOST.saturating_sub(self.len() - (b - a))).collect();
         self.replace(a, b, &clean);
     }

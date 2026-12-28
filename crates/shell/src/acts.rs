@@ -235,6 +235,31 @@ impl App {
                     }
                 }
             }
+            Act::PromptEnhance => self.enhance_prompt(),
+            Act::PromptPaste => {
+                if let Some(clipboard::Clip::Text(s)) = clipboard::read(self.link_host()) {
+                    let mut tb = TextBox::default();
+                    tb.insert(&s);
+                    self.st.drafts.insert(Field::Prompt, tb);
+                    self.set_field(Some(Field::Prompt));
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
+            }
+            Act::PromptCopy => {
+                if let PromptState::Done { text, .. } = self.st.prompt.clone() {
+                    if self.copy(&text) {
+                        self.st.prompt = PromptState::Done { text, copied: true };
+                        self.dirty |= topic::VIEW;
+                    }
+                }
+            }
+            Act::PromptClear => {
+                self.st.drafts.insert(Field::Prompt, TextBox::default());
+                self.st.prompt_seq += 1;
+                self.st.prompt = PromptState::Idle;
+                self.set_field(Some(Field::Prompt));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
 
             Act::Day(d) => {
                 self.st.day = d;
@@ -607,8 +632,33 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Prompt => self.enhance_prompt(),
+            Field::Name | Field::Font | Field::Github | Field::PromptKey | Field::PromptModel | Field::PromptEndpoint => self.set_field(None),
         }
+    }
+    pub fn enhance_prompt(&mut self) {
+        let input = self.st.draft(Field::Prompt).trim().to_string();
+        if input.is_empty() {
+            self.st.prompt = PromptState::Error(tr("Enter or paste a prompt first").into());
+            self.dirty |= topic::VIEW;
+            return;
+        }
+        if let Err(e) = smooth_core::prompt::request_plan(&self.st.cfg.prompt, &input) {
+            let msg = match e {
+                smooth_core::prompt::PromptError::EmptyInput => tr("Enter or paste a prompt first"),
+                smooth_core::prompt::PromptError::MissingKey => tr("Missing API key"),
+                smooth_core::prompt::PromptError::InvalidEndpoint => tr("Invalid API endpoint"),
+                smooth_core::prompt::PromptError::InvalidModel => tr("Invalid model name"),
+            };
+            self.st.prompt = PromptState::Error(msg.into());
+            self.dirty |= topic::VIEW;
+            return;
+        }
+        self.st.prompt_seq += 1;
+        let seq = self.st.prompt_seq;
+        self.st.prompt = PromptState::Working(seq);
+        self.dirty |= topic::VIEW;
+        jobs::enhance_prompt(&self.link, seq, self.st.cfg.prompt.clone(), input);
     }
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {
@@ -622,6 +672,9 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::PromptKey => self.set(|c| c.prompt.set_active_key(t)),
+            Field::PromptModel => self.set(|c| c.prompt.set_active_model(t)),
+            Field::PromptEndpoint => self.set(|c| c.prompt.endpoint = t),
             _ => {}
         }
     }

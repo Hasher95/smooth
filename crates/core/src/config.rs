@@ -61,6 +61,18 @@ choice!(
     /// How the music pill reacts to the beat.
     Beat { Dynamic, Subtle, Off }
 );
+choice!(
+    /// API provider used by the prompt enhancer.
+    PromptProvider { Gemini, OpenRouter, Custom }
+);
+choice!(
+    /// Target model for which prompts are optimised.
+    PromptTarget { GeminiNeon, GeminiFlash, Claude, Gpt, General }
+);
+choice!(
+    /// Rewriting style applied by the prompt enhancer.
+    PromptStyle { Agentic, Concise, Detailed, Debug }
+);
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
@@ -113,6 +125,7 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    Prompt,
     ShowDesktop,
 }
 
@@ -131,6 +144,7 @@ impl Island {
         Island::ScreenTime,
         Island::Wallpaper,
         Island::Tray,
+        Island::Prompt,
         Island::ShowDesktop,
     ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
@@ -152,6 +166,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub prompt: PromptCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -324,6 +339,61 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptCfg {
+    pub provider: PromptProvider,
+    pub gemini_key: String,
+    pub openrouter_key: String,
+    pub custom_key: String,
+    pub gemini_model: String,
+    pub openrouter_model: String,
+    pub custom_model: String,
+    pub endpoint: String,
+    pub target: PromptTarget,
+    pub style: PromptStyle,
+    pub auto_copy: bool,
+}
+
+impl PromptCfg {
+    pub fn active_key(&self) -> &str {
+        match self.provider {
+            PromptProvider::Gemini => &self.gemini_key,
+            PromptProvider::OpenRouter => &self.openrouter_key,
+            PromptProvider::Custom => &self.custom_key,
+        }
+    }
+    pub fn set_active_key(&mut self, key: String) {
+        match self.provider {
+            PromptProvider::Gemini => self.gemini_key = key,
+            PromptProvider::OpenRouter => self.openrouter_key = key,
+            PromptProvider::Custom => self.custom_key = key,
+        }
+    }
+    pub fn active_model(&self) -> &str {
+        match self.provider {
+            PromptProvider::Gemini => &self.gemini_model,
+            PromptProvider::OpenRouter => &self.openrouter_model,
+            PromptProvider::Custom => &self.custom_model,
+        }
+    }
+    pub fn set_active_model(&mut self, model: String) {
+        match self.provider {
+            PromptProvider::Gemini => self.gemini_model = model,
+            PromptProvider::OpenRouter => self.openrouter_model = model,
+            PromptProvider::Custom => self.custom_model = model,
+        }
+    }
+    pub fn resolved_model(&self) -> &str {
+        let m = self.active_model().trim();
+        if m.is_empty() {
+            crate::prompt::default_model(self.provider)
+        } else {
+            m
+        }
+    }
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -461,6 +531,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            prompt: section(&t, "prompt"),
         };
         c.repair();
         c
@@ -528,6 +599,13 @@ mod tests {
         c.bar.floating_panels = true;
         assert!(!c.bar.order.contains(&Island::ShowDesktop));
         c.bar.order.push(Island::ShowDesktop);
+        c.prompt.provider = PromptProvider::OpenRouter;
+        c.prompt.openrouter_key = "sk-or-test".into();
+        c.prompt.openrouter_model = "anthropic/claude-sonnet-4".into();
+        c.prompt.target = PromptTarget::Claude;
+        c.prompt.style = PromptStyle::Detailed;
+        c.prompt.auto_copy = true;
+        c.bar.order.push(Island::Prompt);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 

@@ -1220,6 +1220,19 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::PromptEnhanced(seq, res) => {
+                if seq != self.st.prompt_seq {
+                    return;
+                }
+                match res {
+                    Ok(text) => {
+                        let copied = self.st.cfg.prompt.auto_copy && self.copy(&text);
+                        self.st.prompt = PromptState::Done { text, copied };
+                    }
+                    Err(e) => self.st.prompt = PromptState::Error(e),
+                }
+                self.dirty |= topic::VIEW;
+            }
         }
     }
 
@@ -1790,9 +1803,17 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
+            What::Widget(Island::Prompt) => self.set_field(Some(Field::Prompt)),
             What::Settings(_) => {
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [
+                    (Field::Name, c.general.name.as_str()),
+                    (Field::Font, c.look.font.as_str()),
+                    (Field::Github, c.feeds.github.as_str()),
+                    (Field::PromptKey, c.prompt.active_key()),
+                    (Field::PromptModel, c.prompt.active_model()),
+                    (Field::PromptEndpoint, c.prompt.endpoint.as_str()),
+                ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
@@ -2241,6 +2262,11 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
+        }
+        if was.prompt.provider != now.prompt.provider {
+            self.st.drafts.insert(Field::PromptKey, TextBox::new(now.prompt.active_key()));
+            self.st.drafts.insert(Field::PromptModel, TextBox::new(now.prompt.active_model()));
+            self.dirty |= topic::EDIT;
         }
         if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);

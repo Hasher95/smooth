@@ -35,6 +35,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Prompt => (460.0, 520.0f32.min(max)),
             Island::Apps => {
                 let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
@@ -167,6 +168,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Ai => limits(ui, a),
         Island::Github => github(ui, a),
         Island::ScreenTime => screen(ui, a),
+        Island::Prompt => prompt(ui, a),
         Island::Wallpaper => {
             title(ui, &mut a, tr("Wallpaper"), "");
             a.cut_top(4.0);
@@ -581,14 +583,131 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
     }
 }
 
+fn prompt(ui: &mut Ui, mut a: Rect) {
+    let st = ui.st;
+    let c = ui.c;
+    let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
+    title(ui, &mut a, tr("Prompt enhancer"), "");
+    ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Prompt)));
+    a.cut_top(4.0);
+
+    // Target model & style dropdown selectors.
+    let selects = a.cut_top(32.0).columns(2, 8.0);
+    let draw_select = |ui: &mut Ui, r: Rect, label: &str, title: &str, menu: Menu| {
+        ui.p.icon(g::DOWN, rect(r.right() - 26.0, r.y, 18.0, r.h), 11.5, c.dim);
+        let btn = ui.button(r, None, label, Kind::Normal, Act::Open(What::Menu(menu)));
+        btn.detail = title.into();
+    };
+    draw_select(ui, selects[0], super::menu::prompt_target_name(st.cfg.prompt.target), tr("Target model"), Menu::PromptTarget);
+    draw_select(ui, selects[1], super::menu::prompt_style_name(st.cfg.prompt.style), tr("Style"), Menu::PromptStyle);
+    a.cut_top(10.0);
+
+    // Prompt input field + quick paste button.
+    let mut input_row = a.cut_top(36.0);
+    let paste_btn = input_row.cut_right(36.0);
+    input_row.cut_right(8.0);
+    ui.field(input_row, Field::Prompt, tr("Paste or write a prompt…"), None, 13.0);
+    ui.button(paste_btn, Some(g::PASTE), "", Kind::Normal, Act::PromptPaste).tip = Some(tr("Paste").into());
+    a.cut_top(10.0);
+
+    // Primary enhance button + optional clear button.
+    let busy = matches!(st.prompt, PromptState::Working(_));
+    let has_any = !st.draft(Field::Prompt).is_empty() || !matches!(st.prompt, PromptState::Idle);
+    let mut act_row = a.cut_top(34.0);
+    if has_any {
+        let cw = (ui.p.measure(tr("Clear prompt"), 13.0, 600) + 28.0).clamp(76.0, 128.0);
+        let clear = act_row.cut_right(cw);
+        act_row.cut_right(8.0);
+        ui.button(clear, None, tr("Clear prompt"), Kind::Normal, Act::PromptClear);
+    }
+    let enhance_label = if busy { tr("Enhancing…") } else { tr("Enhance") };
+    ui.button(act_row, Some(g::EDIT), enhance_label, Kind::Primary, if busy { Act::None } else { Act::PromptEnhance });
+    a.cut_top(12.0);
+
+    // Footer actions depending on state.
+    if let PromptState::Done { copied, .. } = &st.prompt {
+        let foot = a.cut_bottom(34.0);
+        a.cut_bottom(10.0);
+        let cols = foot.columns(2, 8.0);
+        let (gl, label) = if *copied { (g::CHECK, tr("Copied")) } else { (g::COPY, tr("Copy")) };
+        ui.button(cols[0], Some(gl), label, Kind::Primary, Act::PromptCopy);
+        ui.button(cols[1], Some(g::REFRESH), tr("Enhance again"), Kind::Normal, Act::PromptEnhance);
+    } else if !smooth_core::prompt::is_configured(&st.cfg.prompt) {
+        let foot = a.cut_bottom(34.0);
+        a.cut_bottom(10.0);
+        ui.button(foot, None, tr("Open settings"), Kind::Normal, Act::Open(What::Settings(Page::Prompt)));
+    }
+
+    // Result / status area.
+    let body_w = (a.w - 28.0).max(60.0);
+    let draft = st.draft(Field::Prompt);
+    match &st.prompt {
+        PromptState::Done { text, .. } => {
+            let h = ui.p.shared().measure(text, 13.0, 400, Some(body_w)).1 + 52.0;
+            ui.out.body = Some((a, h.max(a.h)));
+        }
+        PromptState::Error(msg) => {
+            let h = ui.p.shared().measure(msg, 13.0, 400, Some(body_w)).1 + 30.0;
+            ui.out.body = Some((a, h.max(60.0)));
+        }
+        PromptState::Working(_) => {
+            ui.empty(a, g::REFRESH, tr("Enhancing prompt…"), super::menu::prompt_target_name(st.cfg.prompt.target));
+        }
+        PromptState::Idle => {
+            if draft.chars().count() > 48 {
+                let h = ui.p.shared().measure(draft, 12.5, 400, Some(body_w)).1 + 52.0;
+                ui.out.body = Some((a, h.max(a.h)));
+            } else {
+                let sub = if smooth_core::prompt::is_configured(&st.cfg.prompt) { tr("Paste a prompt and press Enter") } else { tr("Add an API key in settings") };
+                ui.empty(a, g::EDIT, tr("Prompt enhancer"), sub);
+            }
+        }
+    }
+}
+
 pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
+    let c = ui.c;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
             plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);
+        }
+        return;
+    }
+    if *w == What::Widget(Island::Prompt) {
+        let pad_w = (a.w - 28.0).max(60.0);
+        match &st.prompt {
+            PromptState::Done { text, .. } => {
+                let th = ui.p.shared().measure(text, 13.0, 400, Some(pad_w)).1;
+                let card = a.cut_top((th + 50.0).min(a.h));
+                ui.card(card);
+                let mut q = card.inset(14.0, 12.0);
+                ui.text(tr("Enhanced prompt"), q.cut_top(20.0), 12.0, 600, c.accent);
+                q.cut_top(6.0);
+                ui.para(text, q, 13.0, c.text);
+            }
+            PromptState::Error(msg) => {
+                let th = ui.p.shared().measure(msg, 13.0, 400, Some(pad_w)).1;
+                let card = a.cut_top((th + 26.0).min(a.h));
+                ui.p.fill(card, 14.0, c.bad.alpha(if c.dark { 0.16 } else { 0.12 }));
+                ui.para(msg, card.inset(14.0, 12.0), 13.0, c.bad);
+            }
+            PromptState::Idle => {
+                let draft = st.draft(Field::Prompt);
+                if draft.chars().count() > 48 {
+                    let th = ui.p.shared().measure(draft, 12.5, 400, Some(pad_w)).1;
+                    let card = a.cut_top((th + 50.0).min(a.h));
+                    ui.card(card);
+                    let mut q = card.inset(14.0, 12.0);
+                    ui.text(tr("Input preview"), q.cut_top(20.0), 12.0, 600, c.dim);
+                    q.cut_top(6.0);
+                    ui.para(draft, q, 12.5, c.dim);
+                }
+            }
+            PromptState::Working(_) => {}
         }
         return;
     }

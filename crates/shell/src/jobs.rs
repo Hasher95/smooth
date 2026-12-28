@@ -69,6 +69,7 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    PromptEnhanced(u64, std::result::Result<String, String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -535,5 +536,25 @@ pub fn choose_icon(link: &Link, id: String) {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
+    });
+}
+
+/// Calls the configured prompt enhancer API on a background thread.
+pub fn enhance_prompt(link: &Link, seq: u64, cfg: smooth_core::config::PromptCfg, input: String) {
+    let link = link.clone();
+    thread("prompt", move || {
+        let plan = match smooth_core::prompt::request_plan(&cfg, &input) {
+            Ok(p) => p,
+            Err(smooth_core::prompt::PromptError::EmptyInput) => return link.send(Msg::PromptEnhanced(seq, Err(tr("Enter or paste a prompt first").into()))),
+            Err(smooth_core::prompt::PromptError::MissingKey) => return link.send(Msg::PromptEnhanced(seq, Err(tr("Missing API key").into()))),
+            Err(smooth_core::prompt::PromptError::InvalidEndpoint) => return link.send(Msg::PromptEnhanced(seq, Err(tr("Invalid API endpoint").into()))),
+            Err(smooth_core::prompt::PromptError::InvalidModel) => return link.send(Msg::PromptEnhanced(seq, Err(tr("Invalid model name").into()))),
+        };
+        let headers: Vec<(&str, &str)> = plan.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let res = match os::web::post_json(&plan.url, &headers, &plan.body, plan.allow_loopback_http) {
+            Ok((status, body)) => smooth_core::prompt::parse_response(cfg.provider, status, &body),
+            Err(e) => Err(e.to_string()),
+        };
+        link.send(Msg::PromptEnhanced(seq, res));
     });
 }

@@ -23,6 +23,67 @@ impl Drop for Handle {
 }
 
 const LIMIT: usize = 8 << 20;
+const POST_LIMIT: usize = 2 << 20;
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// Sends a JSON `POST` request and returns `(status_code, body_text)` for any HTTP status so callers
+/// can surface API error payloads. Only HTTPS is permitted unless `allow_loopback_http` is set for
+/// a strict loopback host (`localhost`, `127.0.0.1`, `::1`).
+pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str, allow_loopback_http: bool) -> Result<(u32, String)> {
+    unsafe {
+        let wide: Vec<u16> = url.encode_utf16().collect();
+        if wide.is_empty() {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
+        WinHttpCrackUrl(&wide, 0, &mut u)?;
+        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
+        let secure = match u.nScheme {
+            WINHTTP_INTERNET_SCHEME_HTTPS => true,
+            WINHTTP_INTERNET_SCHEME_HTTP if allow_loopback_http && is_loopback_host(&host.to_string_lossy()) => false,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        // SAFETY: the host pointer lies inside wide, which outlives this block.
+        let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
+        let path = HSTRING::from_wide(&request_path(&wide[after..]));
+        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+        WinHttpSetTimeouts(s.0, 5000, 10_000, 15_000, 45_000)?;
+        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = Handle::new(WinHttpOpenRequest(c.0, w!("POST"), &path, None, None, std::ptr::null(), flags))?;
+        let mut hdr = String::from("Content-Type: application/json; charset=utf-8\r\n");
+        for &(k, v) in headers {
+            hdr.push_str(k);
+            hdr.push_str(": ");
+            hdr.push_str(v);
+            hdr.push_str("\r\n");
+        }
+        let hdr_w: Vec<u16> = hdr.encode_utf16().collect();
+        WinHttpAddRequestHeaders(r.0, &hdr_w, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)?;
+        let bytes = body.as_bytes();
+        let len = u32::try_from(bytes.len()).map_err(|_| Error::from(E_INVALIDARG))?;
+        WinHttpSendRequest(r.0, None, Some(bytes.as_ptr() as *const c_void), len, len, 0)?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
+        let mut out = vec![];
+        let mut b = [0u8; 16384];
+        loop {
+            let mut n = 0;
+            WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
+            if n == 0 || out.len() > POST_LIMIT {
+                break;
+            }
+            out.extend_from_slice(&b[..n as usize]);
+        }
+        Ok((code, String::from_utf8_lossy(&out).into_owned()))
+    }
+}
 
 pub fn get(url: &str) -> Result<String> {
     fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -119,5 +180,19 @@ mod tests {
     fn only_https_is_fetched() {
         assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
         assert!(fetch("", 10, |_| {}).is_err());
+    }
+    #[test]
+    fn post_json_allows_only_https_or_strict_loopback_http() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("localhost.evil.com"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(post_json("http://example.com/v1/chat/completions", &[], "{}", false).is_err());
+        assert!(post_json("http://example.com/v1/chat/completions", &[], "{}", true).is_err());
+        assert!(post_json("http://127.0.0.1:1234/v1/chat/completions", &[], "{}", false).is_err());
+        assert!(post_json("", &[], "{}", true).is_err());
     }
 }

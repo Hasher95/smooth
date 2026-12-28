@@ -366,6 +366,32 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillGeometry(&g, &b, None) }
         }
     }
+    /// Monochrome four-point sparkle with a tiny companion star, for the prompt enhancer icon.
+    pub fn sparkle(&self, a: Rect, col: Color) {
+        if a.w <= 0.0 || a.h <= 0.0 || col.a <= 0.0 || !self.sees(a) {
+            return;
+        }
+        let s = a.w.min(a.h) / 24.0;
+        let ox = a.x + (a.w - 24.0 * s) * 0.5;
+        let oy = a.y + (a.h - 24.0 * s) * 0.5;
+        let p = |x: f32, y: f32| v2(ox + x * s, oy + y * s);
+        let star = |sink: &ID2D1GeometrySink, cx: f32, cy: f32, r: f32| unsafe {
+            let k = r * 0.24;
+            sink.BeginFigure(p(cx, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(cx + k, cy - k), point2: p(cx + k, cy - k), point3: p(cx + r, cy) });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(cx + k, cy + k), point2: p(cx + k, cy + k), point3: p(cx, cy + r) });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(cx - k, cy + k), point2: p(cx - k, cy + k), point3: p(cx - r, cy) });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(cx - k, cy - k), point2: p(cx - k, cy - k), point3: p(cx, cy - r) });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        };
+        let g = self.path(|sink| {
+            star(sink, 10.2, 13.0, 8.2);
+            star(sink, 18.6, 5.8, 3.6);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
     /// Tapered progress slice hugging the bottom of capsule `a` whose flat top edge meets the
     /// rising left and right corner arcs at two sharp points (no blunt rounded ends).
     #[allow(clippy::too_many_arguments)]

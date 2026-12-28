@@ -233,6 +233,15 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 What::Island(Island::Ai)
             }
         }
+        "widget-prompt-done" => {
+            st.cfg.prompt.gemini_key = "AIzaDemo".into();
+            st.drafts.insert(Field::Prompt, TextBox::new("fix the shadow rendering bug on transparent panels and check the tests"));
+            st.prompt = PromptState::Done {
+                text: "Inspect the transparent glass shadow rendering code in `crates/compose/src/glass.rs`.\n\nObjective:\n- Identify why dark halos appear behind transparent panels.\n- Apply the minimal safe fix so the interior stays fully transparent.\n- Add or update unit tests and run the workspace test suite.".into(),
+                copied: false,
+            };
+            What::Widget(Island::Prompt)
+        }
         "menu" => What::Menu(Menu::App("Notes".into())),
         "menu-start" => What::Menu(Menu::StartApp("Notes".into())),
         "menu-language" => What::Menu(Menu::Language),
@@ -519,7 +528,8 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
-    cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Gpu, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
+    cfg.bar.order =
+        vec![Island::Wallpaper, Island::Github, Island::Gpu, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Prompt, Island::Disk, Island::ShowDesktop];
     cfg.weather.town = Some(Town { name: "Kraków".into(), region: "Małopolskie, Polska".into(), lat: 50.0, lon: 20.0 });
     cfg.feeds.github = "ada".into();
     cfg.bar.hidden_apps = vec!["Hidden".into()];

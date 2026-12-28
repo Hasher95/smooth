@@ -3,10 +3,30 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
+use smooth_core::config::{Config, PromptStyle, PromptTarget};
 use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::removal::{self, Remove};
 use smooth_core::stash::StashKind;
+
+pub fn prompt_target_name(t: PromptTarget) -> &'static str {
+    match t {
+        PromptTarget::GeminiNeon => "Gemini 4 Neon",
+        PromptTarget::GeminiFlash => "Gemini Flash",
+        PromptTarget::Claude => "Claude",
+        PromptTarget::Gpt => "GPT / Codex",
+        PromptTarget::General => tr("General"),
+    }
+}
+
+pub fn prompt_style_name(s: PromptStyle) -> &'static str {
+    match s {
+        PromptStyle::Agentic => tr("Agentic dev"),
+        PromptStyle::Concise => tr("Concise"),
+        PromptStyle::Detailed => tr("Detailed"),
+        PromptStyle::Debug => tr("Debug & fix"),
+    }
+}
 
 struct Item {
     glyph: char,
@@ -128,6 +148,28 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
             }
             rows
+        }
+        Menu::PromptTarget => {
+            let now = st.cfg.prompt.target;
+            PromptTarget::ALL
+                .iter()
+                .copied()
+                .map(|t| {
+                    let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| c.prompt.target = t));
+                    i(if now == t { g::CHECK } else { NONE }, prompt_target_name(t), act)
+                })
+                .collect()
+        }
+        Menu::PromptStyle => {
+            let now = st.cfg.prompt.style;
+            PromptStyle::ALL
+                .iter()
+                .copied()
+                .map(|s| {
+                    let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| c.prompt.style = s));
+                    i(if now == s { g::CHECK } else { NONE }, prompt_style_name(s), act)
+                })
+                .collect()
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };

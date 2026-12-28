@@ -27,6 +27,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
         Page::Ai => (g::BOLT, tr("AI limits")),
+        Page::Prompt => (g::EDIT, tr("Prompt enhancer")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
         Page::About => (g::INFO, tr("About")),
@@ -139,11 +140,14 @@ impl List<'_, '_, '_> {
     }
     /// A choice among many, which opens as a menu under the pointer.
     fn select(&mut self, title: &str, sub: &str, label: &str, widest: f32, menu: Menu) {
-        let w = (widest + 52.0).min((self.a.w - 2.0 * ROW_PAD) * 0.5);
+        let w = (widest + 58.0).min((self.a.w - 2.0 * ROW_PAD) * 0.5);
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 16.0, w, 32.0);
-        self.ui.p.icon(g::DOWN, rect(r.right() - 30.0, r.y, 20.0, r.h), 12.0, self.ui.c.dim);
-        self.ui.button(r.inset(0.0, 0.0), None, label, Kind::Normal, Act::Open(What::Menu(menu))).detail = title.into();
+        let c = self.ui.c;
+        self.ui.p.fill(r, 14.0, c.track);
+        self.ui.text(label, rect(r.x + 14.0, r.y, (r.w - 42.0).max(0.0), r.h), 13.0, 600, c.text);
+        self.ui.p.icon(g::DOWN, rect(r.right() - 28.0, r.y, 18.0, r.h), 12.0, c.dim);
+        self.ui.spot(r, label, 14.0, Act::Open(What::Menu(menu))).detail = title.into();
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
@@ -192,6 +196,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Prompt => tr("Prompt enhancer"),
         Island::ShowDesktop => tr("Show desktop"),
     }
 }
@@ -465,6 +470,38 @@ fn rows(l: &mut List, p: Page) {
             l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
             l.section(tr("Notifications"));
             l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
+        }
+        Page::Prompt => {
+            l.section(tr("Provider"));
+            l.pick(
+                tr("Provider"),
+                "",
+                picks!(cfg.prompt.provider, prompt.provider; "Gemini" => PromptProvider::Gemini, "OpenRouter" => PromptProvider::OpenRouter, tr("Custom") => PromptProvider::Custom),
+            );
+            let (key_sub, key_hint) = match cfg.prompt.provider {
+                PromptProvider::Gemini => (tr("Stored locally; sent only to Google Gemini"), "AIza…"),
+                PromptProvider::OpenRouter => (tr("Stored locally; sent only to OpenRouter"), "sk-or-…"),
+                PromptProvider::Custom => (tr("Optional for local servers"), "sk-…"),
+            };
+            l.field(tr("API key"), key_sub, Field::PromptKey, key_hint);
+            l.field(tr("Model"), tr("Leave empty for the default model"), Field::PromptModel, smooth_core::prompt::default_model(cfg.prompt.provider));
+            if cfg.prompt.provider == PromptProvider::Custom {
+                l.field(tr("Endpoint"), tr("OpenAI-compatible chat completions URL"), Field::PromptEndpoint, "https://…/v1/chat/completions");
+            }
+            match cfg.prompt.provider {
+                PromptProvider::Gemini => l.button("Google AI Studio", tr("Create a free personal API key"), tr("Open"), Act::Url("https://aistudio.google.com/apikey".into())),
+                PromptProvider::OpenRouter => l.button("OpenRouter", tr("Manage your API keys and models"), tr("Open"), Act::Url("https://openrouter.ai/keys".into())),
+                PromptProvider::Custom => {}
+            }
+            l.section(tr("Prompt enhancer"));
+            let widest_target = PromptTarget::ALL.iter().map(|t| l.ui.p.measure(super::menu::prompt_target_name(*t), 13.0, 600)).fold(0.0, f32::max);
+            l.select(tr("Target model"), tr("Optimise prompts for this model"), super::menu::prompt_target_name(cfg.prompt.target), widest_target, Menu::PromptTarget);
+            let widest_style = PromptStyle::ALL.iter().map(|s| l.ui.p.measure(super::menu::prompt_style_name(*s), 13.0, 600)).fold(0.0, f32::max);
+            l.select(tr("Style"), tr("How the prompt is rewritten"), super::menu::prompt_style_name(cfg.prompt.style), widest_style, Menu::PromptStyle);
+            l.toggle(tr("Copy result automatically"), tr("Puts the enhanced prompt straight into your clipboard"), cfg.prompt.auto_copy, |c| c.prompt.auto_copy ^= true);
+            let on = cfg.bar.order.contains(&Island::Prompt);
+            l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Prompt) } else { c.bar.order.push(Island::Prompt) })));
+            l.note(tr("Your API key stays in your local settings file and is only sent to the provider you chose."));
         }
         Page::Feeds => {
             l.section(tr("Weather"));

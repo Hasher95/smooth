@@ -71,6 +71,8 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    PromptTarget,
+    PromptStyle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,12 +85,13 @@ pub enum Page {
     Alerts,
     Keys,
     Ai,
+    Prompt,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Prompt, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +119,10 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    Prompt,
+    PromptKey,
+    PromptModel,
+    PromptEndpoint,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +204,10 @@ pub enum Act {
     NoteDismiss(u32),
     NotesClear,
     CopyCode,
+    PromptEnhance,
+    PromptPaste,
+    PromptCopy,
+    PromptClear,
     Day(Date),
     Month,
     EventDelete(usize),
@@ -346,6 +357,18 @@ pub enum Pill {
     Idle,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PromptState {
+    #[default]
+    Idle,
+    Working(u64),
+    Done {
+        text: String,
+        copied: bool,
+    },
+    Error(String),
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -438,6 +461,8 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub prompt: PromptState,
+    pub prompt_seq: u64,
 }
 
 impl State {
@@ -520,6 +545,8 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            prompt: PromptState::Idle,
+            prompt_seq: 0,
         }
     }
     pub fn today(&self) -> Date {
