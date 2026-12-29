@@ -157,4 +157,4 @@ p = subprocess.Popen(
 for n in range(int(L * 60)):
     p.stdin.write(fr(s, n, sub, True))
 p.stdin.close()
-p.wait()
+sys.exit(p.wait())

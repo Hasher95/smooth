@@ -50,6 +50,25 @@ fn command(bar: HWND, id: usize) -> bool {
 pub fn toggle_desktop() -> bool {
     explorer_bars().first().is_some_and(|b| command(*b, SHOW_DESKTOP))
 }
+/// Close the Start menu of Windows. The same would open it, so only for when it is open.
+pub fn close_start() {
+    if let Some(b) = explorer_bars().first() {
+        let _ = unsafe { PostMessageW(Some(*b), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0)) };
+    }
+}
+/// Open the Start menu of Windows. A hidden taskbar may be deaf to the command, so the keys come first. Never both: the second
+/// would close it again.
+pub fn open_start() {
+    if !crate::keys::busy() && crate::keys::ctrl_esc() {
+        return;
+    }
+    if let Some(b) = explorer_bars().first() {
+        let mut explorer = 0;
+        unsafe { GetWindowThreadProcessId(*b, Some(&mut explorer)) };
+        let _ = unsafe { AllowSetForegroundWindow(explorer) };
+        close_start();
+    }
+}
 /// Open the window that runs a command, and bring it to the front. Waits for it, so not for the interface.
 pub fn run_dialog() -> bool {
     let Some(bar) = explorer_bars().first().copied() else { return false };
@@ -83,6 +102,9 @@ pub fn run_dialog() -> bool {
 
 fn data(h: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() }
+}
+fn state() -> u32 {
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) as u32 }
 }
 fn set_state(state: u32) {
     if let Some(h) = explorer_bars().first() {
@@ -123,40 +145,111 @@ pub fn finish(time: Duration) -> bool {
     }
 }
 
-/// It is being given back, so nobody may hide it again.
-static RETURNED: AtomicBool = AtomicBool::new(false);
+/// Kept on a taskbar that was made clear, so whoever puts it back knows, also another process. The value says what
+/// it was like.
+const CLEAR: PCWSTR = w!("Smooth.Clear");
+const WAS_PLAIN: isize = 1;
+const WAS_LAYERED: isize = 2;
+
+/// Out of sight: a window that is entirely see-through also lets the mouse through. To Windows it stays a window that is shown, and it has to.
+/// Programs that change the keyboard layout stop working without a taskbar, and Explorer has nothing to show again.
+/// Waits for Explorer.
+fn clear(h: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let layered = style & WS_EX_LAYERED.0 as isize != 0;
+        if GetPropW(h, CLEAR).is_invalid() {
+            let was = if layered { WAS_LAYERED } else { WAS_PLAIN };
+            // Without the note nobody would make it solid again.
+            if SetPropW(h, CLEAR, Some(HANDLE(was as _))).is_err() {
+                return;
+            }
+        } else if layered && alpha(h) == Some(0) {
+            return;
+        }
+        if !layered {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        }
+        if SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_err() {
+            solid(h);
+        }
+    }
+}
+fn is_clear(h: HWND) -> bool {
+    alpha(h) == Some(0)
+}
+/// Every taskbar that can be seen goes: at once, and see-through as soon as Explorer has answered. One that cannot be made so stays hidden.
+fn clear_all() {
+    for h in explorer_bars() {
+        cover_one(h);
+        clear(h);
+        if is_clear(h) && !unsafe { IsWindowVisible(h) }.as_bool() {
+            let _ = unsafe { ShowWindowAsync(h, SW_SHOWNA) };
+        }
+    }
+}
+/// Not waiting: if Explorer hangs, the bar must not hang with it.
+fn cover_one(h: HWND) -> bool {
+    let seen = !is_clear(h) && unsafe { IsWindowVisible(h) }.as_bool();
+    if seen {
+        let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+    }
+    seen
+}
+fn alpha(h: HWND) -> Option<u8> {
+    let (mut a, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut how)) }.ok()?;
+    how.contains(LWA_ALPHA).then_some(a)
+}
+/// Undo `clear`. What can be seen comes first and needs no answer.
+fn solid(h: HWND) {
+    unsafe {
+        let was = GetPropW(h, CLEAR).0 as isize;
+        if was == 0 {
+            return;
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        if was == WAS_PLAIN {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
+        }
+        let _ = RemovePropW(h, CLEAR);
+    }
+}
+
+/// It is not ours, or is being given back, so nobody may hide it again. A copy that never took it leaves it alone, even
+/// if there is a note of another one.
+static RETURNED: AtomicBool = AtomicBool::new(true);
 
 pub fn hidden() -> bool {
     note().exists()
 }
 pub fn hide() {
     ask(|| {
-        let fresh = !hidden();
-        if fresh {
-            let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32;
-            if smooth_core::store::write_atomic(&note(), state.to_string().as_bytes()).is_err() {
-                return;
-            }
+        let state = (!hidden()).then(state);
+        if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
+            return;
         }
         RETURNED.store(false, SeqCst);
         // Out of sight first: that needs no answer.
-        cover();
+        for h in explorer_bars() {
+            cover_one(h);
+        }
+        clear_all();
         set_state(ABS_AUTOHIDE);
-        cover();
+        clear_all();
     });
 }
-/// Hide what Explorer has shown again.
+/// Hide what Explorer has made anew, such as the taskbar of another screen.
 pub fn cover() {
     if RETURNED.load(SeqCst) || !hidden() {
         return;
     }
-    for h in explorer_bars() {
-        unsafe {
-            if IsWindowVisible(h).as_bool() {
-                // Not waiting: if Explorer hangs, the bar must not hang with it.
-                let _ = ShowWindowAsync(h, SW_HIDE);
+    if explorer_bars().into_iter().filter(|h| cover_one(*h)).count() > 0 {
+        ask(|| {
+            if !RETURNED.load(SeqCst) && hidden() {
+                clear_all();
             }
-        }
+        });
     }
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
@@ -164,8 +257,12 @@ pub fn cover_again() {
     cover();
     ask(|| {
         if !RETURNED.load(SeqCst) && hidden() {
-            set_state(ABS_AUTOHIDE);
-            cover();
+            clear_all();
+            // Being told makes Explorer arrange its taskbars anew, and it may show one of them again over that.
+            if state() & ABS_AUTOHIDE == 0 {
+                set_state(ABS_AUTOHIDE);
+                clear_all();
+            }
         }
     });
 }
@@ -178,6 +275,7 @@ pub fn give_back(time: Duration) {
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
+    crate::tray::return_tasks();
     let Ok(t) = std::fs::read_to_string(note()) else { return };
     let bars = explorer_bars();
     if bars.is_empty() {
@@ -193,6 +291,7 @@ pub fn restore() {
         }
     };
     show();
+    bars.iter().for_each(|h| solid(*h));
     set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
     // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
     let _ = std::fs::remove_file(note());
@@ -216,7 +315,7 @@ pub fn settle() {
             ok && inside * 2 > (r.right - r.left) * (r.bottom - r.top) && !PtInRect(&r, p).as_bool()
         })
     };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32;
+    let state = state();
     if state & ABS_AUTOHIDE != 0 && !hidden() && stuck() {
         set_state(ABS_ALWAYSONTOP);
         set_state(state);
@@ -315,6 +414,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_window_made_clear_can_be_put_back() {
+        unsafe {
+            for ex in [WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW | WS_EX_LAYERED] {
+                let h = CreateWindowExW(ex, w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let before = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                // Twice changes nothing, and does not forget what it was like.
+                for _ in 0..2 {
+                    clear(h);
+                    assert_eq!(alpha(h), Some(0));
+                }
+                solid(h);
+                assert_eq!(GetWindowLongPtrW(h, GWL_EXSTYLE), before);
+                assert!(alpha(h).is_none_or(|a| a == 255) && GetPropW(h, CLEAR).is_invalid());
+                DestroyWindow(h).unwrap();
+            }
+        }
+    }
     #[test]
     fn strip_rect_and_work_area_check_top_and_bottom() {
         let m = crate::util::Monitor { id: 1, name: String::new(), x: -1920, y: 120, w: 1920, h: 1200, scale: 1.0, primary: false };

@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::SystemServices::{GUID_POWERSCHEME_PERSONALITY, NO_SUBGROUP_GUID};
 use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,27 +49,37 @@ fn powrprof(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
     let h = (*DLL.get_or_init(|| unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok().map(|h| h.0 as isize) }))?;
     unsafe { GetProcAddress(HMODULE(h as _), name) }
 }
+type Read = unsafe extern "system" fn(*mut GUID) -> u32;
+type Write = unsafe extern "system" fn(*const GUID) -> u32;
+/// What reads and writes the mode, belonging together. Newer versions of Windows remember one for the mains and one for
+/// the battery, and what is in effect may be another: reading that would undo every choice in the interface.
+fn modes() -> Option<(Read, Write)> {
+    let own = match ac_plugged().unwrap_or(true) {
+        true => (s!("PowerGetUserConfiguredACPowerMode"), s!("PowerSetUserConfiguredACPowerMode")),
+        false => (s!("PowerGetUserConfiguredDCPowerMode"), s!("PowerSetUserConfiguredDCPowerMode")),
+    };
+    let set = s!("PowerSetActiveOverlayScheme");
+    [own, (s!("PowerGetActualOverlayScheme"), set), (s!("PowerGetEffectiveOverlayScheme"), set)].into_iter().find_map(|(get, set)| unsafe {
+        Some((std::mem::transmute::<unsafe extern "system" fn() -> isize, Read>(powrprof(get)?), std::mem::transmute::<unsafe extern "system" fn() -> isize, Write>(powrprof(set)?)))
+    })
+}
 /// The slider in Windows' power settings. `None` when the current plan has no modes.
 pub fn mode() -> Option<Mode> {
-    unsafe {
-        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(powrprof(s!("PowerGetEffectiveOverlayScheme"))?);
-        let mut g = GUID::zeroed();
-        (f(&mut g) == 0).then_some(match g {
-            EFFICIENCY => Mode::Efficiency,
-            BEST | BETTER => Mode::Performance,
-            _ => Mode::Balanced,
-        })
-    }
+    let mut g = GUID::zeroed();
+    (active_plan().is_none_or(|p| has_modes(&p)) && unsafe { modes()?.0(&mut g) } == 0).then_some(match g {
+        EFFICIENCY => Mode::Efficiency,
+        BEST | BETTER => Mode::Performance,
+        _ => Mode::Balanced,
+    })
 }
 fn set_mode(m: Mode) {
-    unsafe {
-        let Some(f) = powrprof(s!("PowerSetActiveOverlayScheme")) else { return };
-        let f: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(f);
-        f(&match m {
-            Mode::Efficiency => EFFICIENCY,
-            Mode::Balanced => GUID::zeroed(),
-            Mode::Performance => BEST,
-        });
+    let g = match m {
+        Mode::Efficiency => EFFICIENCY,
+        Mode::Balanced => GUID::zeroed(),
+        Mode::Performance => BEST,
+    };
+    if let Some((_, write)) = modes() {
+        unsafe { write(&g) };
     }
 }
 
@@ -78,16 +89,27 @@ pub struct Plan {
     pub name: String,
     pub active: bool,
 }
-pub fn plans() -> Vec<Plan> {
+fn active_plan() -> Option<GUID> {
     unsafe {
         let mut p = std::ptr::null_mut();
-        let active = if PowerGetActiveScheme(None, &mut p).is_ok() && !p.is_null() {
-            let g = *p;
-            let _ = LocalFree(Some(HLOCAL(p as _)));
-            g
-        } else {
-            GUID::zeroed()
-        };
+        if PowerGetActiveScheme(None, &mut p).is_err() || p.is_null() {
+            return None;
+        }
+        let g = *p;
+        let _ = LocalFree(Some(HLOCAL(p as _)));
+        Some(g)
+    }
+}
+/// Every plan is of one of three kinds, also those of its maker: saving, fast or balanced. Only the last has modes, but
+/// asked for the mode of another one Windows says "balanced".
+fn has_modes(plan: &GUID) -> bool {
+    let mut kind = 2;
+    let _ = unsafe { PowerReadACValueIndex(None, Some(plan), Some(&NO_SUBGROUP_GUID), Some(&GUID_POWERSCHEME_PERSONALITY), &mut kind) };
+    kind == 2
+}
+pub fn plans() -> Vec<Plan> {
+    unsafe {
+        let active = active_plan();
         let mut out = vec![];
         for i in 0.. {
             let (mut g, mut n) = (GUID::zeroed(), 16u32);
@@ -96,7 +118,7 @@ pub fn plans() -> Vec<Plan> {
             }
             let (mut b, mut n) = ([0u16; 256], 512u32);
             if PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n).is_ok() {
-                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: g == active });
+                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: Some(g) == active });
             }
         }
         out
@@ -192,10 +214,14 @@ fn panel(set: Option<f32>) -> Option<f32> {
         r
     }
 }
+thread_local! {
+    /// The darkest and the brightest of the monitors that were asked.
+    static RANGES: std::cell::RefCell<std::collections::HashMap<isize, (u32, u32)>> = Default::default();
+}
 /// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
-fn external(m: isize, set: Option<f32>) -> Option<f32> {
+fn external(id: isize, set: Option<f32>) -> Option<f32> {
     unsafe {
-        let m = HMONITOR(m as _);
+        let m = HMONITOR(id as _);
         let mut n = 0;
         GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
         let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
@@ -203,9 +229,18 @@ fn external(m: isize, set: Option<f32>) -> Option<f32> {
         let mut out = None;
         for p in &v {
             let h = p.hPhysicalMonitor;
+            // While a slider is dragged there is no time to ask again. Two monitors that show the same can differ.
+            let known = RANGES.with_borrow(|r| r.get(&id).copied()).filter(|_| v.len() == 1);
+            if let Some((x, (lo, hi))) = set.zip(known) {
+                if SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32) != 0 {
+                    out = set;
+                    continue;
+                }
+            }
             let (mut lo, mut now, mut hi) = (0, 0, 0);
             if GetMonitorBrightness(h, &mut lo, &mut now, &mut hi) != 0 && hi > lo {
                 out = Some((now.saturating_sub(lo)) as f32 / (hi - lo) as f32);
+                RANGES.with_borrow_mut(|r| r.insert(id, (lo, hi)));
                 if let Some(x) = set {
                     SetMonitorBrightness(h, lo + ((hi - lo) as f32 * x).round() as u32);
                     out = set;
@@ -298,9 +333,8 @@ fn shows_hdr(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> bool {
         DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0
     }
 }
-/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
-fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
-    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
+/// Which picture goes to which screen.
+fn paths() -> Vec<DISPLAYCONFIG_PATH_INFO> {
     unsafe {
         let (mut n, mut k) = (0, 0);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
@@ -311,6 +345,20 @@ fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
             return vec![];
         }
         paths.truncate(n as usize);
+        paths
+    }
+}
+/// Do two screens show the same picture, as a laptop and a projector do?
+pub fn duplicated() -> bool {
+    let paths = paths();
+    let source = |p: &DISPLAYCONFIG_PATH_INFO| (p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart, p.sourceInfo.id);
+    paths.iter().enumerate().any(|(i, p)| paths[..i].iter().any(|q| source(q) == source(p)))
+}
+/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
+fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
+    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
+    let paths = paths();
+    unsafe {
         let here = |p: &DISPLAYCONFIG_PATH_INFO| {
             let header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -424,6 +472,11 @@ mod tests {
         assert_eq!((panel_level([3, 30, 70], Some(true)), panel_level([3, 30, 70], Some(false)), panel_level([3, 30, 70], None)), (0.3, 0.7, 0.3));
         assert_eq!((panel_level([1, 150, 20], Some(false)), panel_level([2, 20, 255], Some(true))), (1.0, 1.0));
         assert_eq!((panel_level([3, 200, 120], Some(true)), panel_level([3, 200, 120], Some(false)), panel_level([3, 200, 120], None)), (1.0, 1.0, 1.0));
+    }
+    #[test]
+    fn there_is_a_way_to_read_the_mode() {
+        let (read, _) = modes().unwrap();
+        assert_eq!(unsafe { read(&mut GUID::zeroed()) }, 0);
     }
     #[test]
     fn structures_have_the_size_windows_expects() {

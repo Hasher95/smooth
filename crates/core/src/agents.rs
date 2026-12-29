@@ -104,8 +104,23 @@ pub fn agents(rows: &[Row]) -> Vec<Agent> {
     out
 }
 
-/// What the user may want to hear about since the last look. A thread seen for the first time is no news:
-/// it has only been renamed or opened again.
+/// Where T3 Code works when that is not Windows itself, by its `desktop-settings.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wsl {
+    /// `None` is the one Windows takes when nobody says which.
+    pub distro: Option<String>,
+    /// Nothing runs on the side of Windows, what is there was left behind.
+    pub only: bool,
+}
+pub fn wsl(settings: &str) -> Option<Wsl> {
+    let v: Value = serde_json::from_str(settings).ok()?;
+    let on = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    let distro = v.get("wslDistro").and_then(Value::as_str).filter(|d| !d.is_empty()).map(String::from);
+    on("wslBackendEnabled").then(|| Wsl { distro, only: on("wslOnly") })
+}
+
+/// What the user may want to hear about since the last look. That a thread seen for the first time is over is no news:
+/// it has only been renamed or opened again. That it waits for the user is.
 pub fn news<'a>(was: &[Agent], now: &'a [Agent]) -> Vec<&'a Agent> {
     now.iter()
         .filter(|a| {
@@ -157,6 +172,16 @@ mod tests {
         assert!(agents(&[Row { parent: "c".into(), ..row("b", "running") }, asks]).is_empty());
     }
     #[test]
+    fn it_can_work_in_a_distribution() {
+        let of = |distro: Option<&str>, only| Some(Wsl { distro: distro.map(String::from), only });
+        assert_eq!(wsl(r#"{"wslBackendEnabled":true,"wslDistro":"Ubuntu","wslOnly":true}"#), of(Some("Ubuntu"), true));
+        assert_eq!(wsl(r#"{"wslBackendEnabled":true,"wslDistro":null}"#), of(None, false));
+        // T3 Code stays on Windows unless the first of the two is on as well.
+        for off in [r#"{"wslBackendEnabled":false,"wslDistro":"Ubuntu","wslOnly":true}"#, r#"{"wslOnly":true}"#, "{}", "[]", "", r#"{"wslBackendEnabled":"true"}"#] {
+            assert_eq!(wsl(off), None, "{off}");
+        }
+    }
+    #[test]
     fn only_changes_are_news() {
         let v = |s: &str, run: &str| agents(&[Row { run: run.into(), ..row("a", s) }]);
         let phases = |was: &[Agent], now: &[Agent]| news(was, now).iter().map(|a| a.phase).collect::<Vec<_>>();
@@ -167,6 +192,7 @@ mod tests {
         assert_eq!(phases(&v("running", "1"), &v("interrupted", "1")), []);
         let asks = agents(&[Row { request: "user_input".into(), ..row("a", "running") }]);
         assert_eq!(phases(&v("running", "1"), &asks), [Phase::Question]);
+        assert_eq!(phases(&[], &asks), [Phase::Question], "it began and asked between two looks");
         assert_eq!(phases(&asks, &asks), []);
         assert!(!Phase::Done.wanted(Agents::Needed) && Phase::Done.wanted(Agents::All) && !Phase::Question.wanted(Agents::Off));
     }

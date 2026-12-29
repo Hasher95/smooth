@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, fade_late, go, scale, single, span, ui_color, Glass};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -56,7 +56,7 @@ impl Carrier {
         go(&self.visual, h!("Offset.X"), None, to.x, on, after)?;
         go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
-        fade(&self.visual, None, 0.0, time, after)
+        fade_late(&self.visual, 0.0, time, after)
     }
 }
 
@@ -109,9 +109,9 @@ fn afloat(gfx: &Rc<Gfx>, w: f32, h: f32, k: f32, draw: impl Fn(&mut Painter)) ->
     l.paint(w / k, h / k, k, draw)?;
     let shadow = c.CreateDropShadow()?;
     shadow.SetMask(l.brush())?;
-    shadow.SetBlurRadius(16.0 * k)?;
-    shadow.SetOffset(Vector3 { X: 0.0, Y: 4.0 * k, Z: 0.0 })?;
-    shadow.SetOpacity(0.32)?;
+    shadow.SetBlurRadius(26.0 * k)?;
+    shadow.SetOffset(Vector3 { X: 0.0, Y: 8.0 * k, Z: 0.0 })?;
+    shadow.SetOpacity(0.45)?;
     l.visual.SetShadow(&shadow)?;
     let v = c.CreateContainerVisual()?;
     v.Children()?.InsertAtTop(&l.visual)?;
@@ -240,6 +240,9 @@ impl Touch {
         visual.SetBrush(&light(c, col)?)?;
         visual.SetOpacity(0.0)?;
         Ok(Touch { visual, size })
+    }
+    pub fn tint(&self, col: Color) -> Result<()> {
+        self.visual.SetBrush(&light(&self.visual.Compositor()?, col)?)
     }
     /// Light up around a point and go out again.
     pub fn at(&self, x: f32, y: f32, time: Duration) -> Result<()> {

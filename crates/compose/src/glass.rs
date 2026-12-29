@@ -37,7 +37,7 @@ pub enum Backdrop {
     Solid,
 }
 
-/// One drop-shadow preset: nine-grid brush, reach and vertical drop, in physical pixels.
+/// One drop-shadow preset: nine-grid brush, reach and vertical drop (negative = upward), in physical pixels.
 #[derive(Clone)]
 pub struct Shadow {
     pub brush: CompositionNineGridBrush,
@@ -47,8 +47,9 @@ pub struct Shadow {
 
 impl Shadow {
     fn new(gfx: &Rc<Gfx>, reach: f32, corner: f32, drop: f32, strength: f32) -> Result<Shadow> {
+        let abs_drop = drop.abs();
         let left_right = reach + corner;
-        let top_bot = reach + drop + corner;
+        let top_bot = reach + abs_drop + corner;
         let w = (left_right * 2.0).round() as u32 + 2;
         let h = (top_bot * 2.0).round() as u32 + 2;
         let px = shadow_pixels(w, h, reach, corner, drop, strength);
@@ -147,19 +148,27 @@ pub struct GlassStyle {
     pub look: GlassLook,
     pub scale: f32,
     /// Floating panels and sheets (radius 24–28).
-    pub shadow: Shadow,
+    pub shadow: Option<Shadow>,
     /// Tighter, subtler shadow for bar islands (radius 20–23).
-    pub close: Shadow,
+    pub close: Option<Shadow>,
     /// Smaller-corner shadow for menus, carried previews and tooltips (radius 11–18).
-    pub compact: Shadow,
+    pub compact: Option<Shadow>,
 }
 
 impl GlassStyle {
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, look: GlassLook, scale: f32, strength: f32) -> Result<GlassStyle> {
+    /// `round`: 1 for a shadow of round corners, 0 for one of square ones. `up`: cast upward for a top bar.
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, look: GlassLook, scale: f32, (strength, round): (f32, f32), up: bool) -> Result<GlassStyle> {
         let s = shadow_strength(look, matches!(backdrop, Backdrop::Solid), strength);
-        let shadow = Shadow::new(gfx, (18.0 * scale).round(), (24.0 * scale).round(), (2.0 * scale).round(), s * 0.76)?;
-        let close = Shadow::new(gfx, (14.0 * scale).round(), (20.0 * scale).round(), (1.5 * scale).round(), s * 0.64)?;
-        let compact = Shadow::new(gfx, (14.0 * scale).round(), (11.0 * scale).round(), (1.5 * scale).round(), s * 0.68)?;
+        let sign = if up { -1.0 } else { 1.0 };
+        let (shadow, close, compact) = if s > 0.0 {
+            (
+                Some(Shadow::new(gfx, (18.0 * scale).round(), (24.0 * scale * round).round(), sign * (2.0 * scale).round(), s * 0.76)?),
+                Some(Shadow::new(gfx, (14.0 * scale).round(), (20.0 * scale * round).round(), sign * (1.5 * scale).round(), s * 0.64)?),
+                Some(Shadow::new(gfx, (14.0 * scale).round(), (11.0 * scale * round).round(), sign * (1.5 * scale).round(), s * 0.68)?),
+            )
+        } else {
+            (None, None, None)
+        };
         Ok(GlassStyle { backdrop, look, scale, shadow, close, compact })
     }
 }
@@ -173,8 +182,13 @@ fn rounded_box_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32)
 
 fn shadow_pixels(w: u32, h: u32, reach: f32, corner: f32, drop: f32, strength: f32) -> Vec<u8> {
     let (wf, hf) = (w as f32, h as f32);
-    let (gx0, gx1, gy0, gy1) = (reach, wf - reach, reach, hf - reach - drop);
-    let (sx0, sx1, sy0, sy1) = (reach, wf - reach, reach + drop, hf - reach);
+    let (gy0, gy1, sy0, sy1) = if drop >= 0.0 {
+        (reach, hf - reach - drop, reach + drop, hf - reach)
+    } else {
+        let ad = -drop;
+        (reach + ad, hf - reach, reach, hf - reach - ad)
+    };
+    let (gx0, gx1, sx0, sx1) = (reach, wf - reach, reach, wf - reach);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -231,6 +245,8 @@ pub struct Glass {
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    /// Hardly a trace of white, and only while the glass is drawn anew.
+    veil: SpriteVisual,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -241,6 +257,7 @@ pub struct Glass {
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
+    bare: Cell<bool>,
     lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
@@ -279,8 +296,10 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let (backdrop, tint, veil) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        veil.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 1, R: 255, G: 255, B: 255 })?)?;
+        veil.SetOpacity(0.0)?;
+        for v in [&backdrop, &tint, &veil] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -294,7 +313,7 @@ impl Glass {
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
@@ -311,6 +330,7 @@ impl Glass {
             props,
             backdrop,
             tint,
+            veil,
             shadow,
             rim,
             content,
@@ -319,6 +339,7 @@ impl Glass {
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
             pressed: Cell::new(false),
+            bare: Cell::new(false),
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
@@ -347,9 +368,9 @@ impl Glass {
     pub fn style(&self, s: &GlassStyle, p: &Palette, kind: ShadowKind) -> Result<()> {
         let c = &self.gfx.compositor;
         let params = backdrop_params(s.look, s.scale, p.dark);
-        let solid = matches!(s.backdrop, Backdrop::Solid);
+        let solid = matches!(s.backdrop, Backdrop::Solid) || p.edge.is_some();
         match &s.backdrop {
-            Backdrop::Live => {
+            Backdrop::Live if p.edge.is_none() => {
                 if params.opacity <= 0.001 {
                     self.backdrop.SetIsVisible(false)?;
                     self.backdrop.SetOpacity(0.0)?;
@@ -377,7 +398,7 @@ impl Glass {
                     self.backdrop.SetOpacity(1.0)?;
                 }
             }
-            Backdrop::Wallpaper(b) => {
+            Backdrop::Wallpaper(b) if p.edge.is_none() => {
                 if params.opacity <= 0.001 {
                     self.backdrop.SetIsVisible(false)?;
                     self.backdrop.SetOpacity(0.0)?;
@@ -387,14 +408,14 @@ impl Glass {
                     self.backdrop.SetOpacity(params.opacity)?;
                 }
             }
-            Backdrop::Solid => {
+            _ => {
                 self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 self.backdrop.SetIsVisible(true)?;
                 self.backdrop.SetOpacity(1.0)?;
             }
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
+            let live = matches!(s.backdrop, Backdrop::Live) && p.edge.is_none();
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let sigma = (s.look.blur * s.scale).max(10.0 * s.scale);
@@ -461,7 +482,13 @@ impl Glass {
 
         let rim = c.CreateLinearGradientBrush()?;
         let r_stops = rim.ColorStops()?;
-        if solid {
+        let no_border = p.rim.0.a <= 0.0 && p.rim.1.a <= 0.0;
+        if p.edge.is_some() || no_border {
+            rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
+            r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
+        } else if solid {
             rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
             rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
             let (top, bot) = if p.dark { (Color::WHITE.alpha(0.12), Color::WHITE.alpha(0.05)) } else { (Color::BLACK.alpha(0.10), Color::BLACK.alpha(0.06)) };
@@ -505,34 +532,38 @@ impl Glass {
                 Finish::Classic => {
                     rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
                     rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-                    r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-                    r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.32)))?)?;
+                    r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
+                    r_stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
                 }
             }
         }
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        line.SetStrokeBrush(&rim)?;
+        line.SetStrokeThickness(if p.edge.is_some() { 2.0 } else { 1.0 })?;
 
-        if let Some(s) = &*self.shine.borrow() {
-            s.active.set(false);
-            let _ = fade(&s.glow, None, 0.0, Duration::ZERO, Duration::ZERO);
-            let _ = fade(&s.rim, None, 0.0, Duration::ZERO, Duration::ZERO);
-            // Force gradient stops to rebuild for the new theme on next hover.
-            s.scale.set(-1.0);
+        if let Some(sh) = &*self.shine.borrow() {
+            sh.active.set(false);
+            let _ = fade(&sh.glow, None, 0.0, Duration::ZERO, Duration::ZERO);
+            let _ = fade(&sh.rim, None, 0.0, Duration::ZERO, Duration::ZERO);
+            sh.scale.set(-1.0);
         }
 
         let sh = match kind {
-            ShadowKind::Panel => &s.shadow,
-            ShadowKind::Island => &s.close,
-            ShadowKind::Compact => &s.compact,
+            ShadowKind::Panel => s.shadow.as_ref(),
+            ShadowKind::Island => s.close.as_ref(),
+            ShadowKind::Compact => s.compact.as_ref(),
         };
         self.set_shadow(sh)
     }
 
-    pub fn set_shadow(&self, s: &Shadow) -> Result<()> {
+    pub fn set_shadow(&self, s: Option<&Shadow>) -> Result<()> {
+        let Some(s) = s else {
+            return self.shadow.SetBrush(None::<&CompositionBrush>);
+        };
         self.shadow.SetBrush(&s.brush)?;
-        let (r, d) = (s.reach, s.drop);
-        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r}, 0)")))?)?;
-        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0 + d)))?)
+        let (r, top, ext) = if s.drop >= 0.0 { (s.reach, s.reach, s.drop) } else { (s.reach, s.reach - s.drop, -s.drop) };
+        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {top}, 0)")))?)?;
+        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0 + ext)))?)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -567,7 +598,7 @@ impl Glass {
             let line = c.CreateRoundedRectangleGeometry()?;
             line.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
             line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
             let shape = c.CreateSpriteShapeWithGeometry(&line)?;
             shape.SetStrokeThickness(1.0)?;
             let rim_brush = c.CreateRadialGradientBrush()?;
@@ -651,7 +682,7 @@ impl Glass {
             let line = c.CreateRoundedRectangleGeometry()?;
             line.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
             line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
             let shape = c.CreateSpriteShapeWithGeometry(&line)?;
             shape.SetStrokeThickness(1.25)?;
             let rim_brush = c.CreateLinearGradientBrush()?;
@@ -774,6 +805,18 @@ impl Glass {
         }
         Ok(())
     }
+    /// Put what has arrived where it belongs once more. A spring that runs while the screen is off can get
+    /// stuck on its way, and nothing tells.
+    pub fn settle(&self) -> Result<()> {
+        let now = Instant::now();
+        for (a, name) in self.values.borrow_mut().iter_mut().zip(NAMES) {
+            if a.settled(now) {
+                let to = a.target();
+                drive(&self.gfx.compositor, &self.props, name, a, to, None, now)?;
+            }
+        }
+        Ok(())
+    }
     /// Where it is on screen right now.
     pub fn shape(&self, now: Instant) -> Shape {
         let v = self.values.borrow();
@@ -808,6 +851,23 @@ impl Glass {
         self.visible.set(false);
         self.fade_until.set(None);
         self.root.SetIsVisible(false)
+    }
+    /// Have all of it drawn again for a moment. Windows keeps the blur it has until something in front of
+    /// it changes, even one that was made while other glass was open.
+    pub fn freshen(&self) -> Result<()> {
+        fade(&self.veil, Some(1.0), 0.0, Duration::from_millis(1500), Duration::ZERO)
+    }
+    /// Only what is in it can be seen, because it lies on glass that is there for several.
+    pub fn bare(&self, on: bool, time: Duration) -> Result<()> {
+        if self.bare.replace(on) == on {
+            return Ok(());
+        }
+        let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
+        parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
+    }
+    /// It ends where windows begin, so it throws no shadow on them.
+    pub fn flat(&self) -> Result<()> {
+        self.shadow.SetIsVisible(false)
     }
     /// Give way a little under the finger.
     pub fn press(&self, down: bool, on: Option<Spring>) -> Result<()> {
@@ -848,10 +908,21 @@ impl Glass {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
+        self.fade_out(time)?;
+        zoom(&self.root, None, 0.96, time)
+    }
+    /// Appear in place. On its way out it turns around where it is.
+    pub fn fade_in(&self, time: Duration) -> Result<()> {
+        let from = (!self.leaving()).then_some(0.0);
+        self.visible.set(true);
+        self.fade_until.set(None);
+        self.root.SetIsVisible(true)?;
+        fade(&self.root, from, 1.0, time, Duration::ZERO)
+    }
+    pub fn fade_out(&self, time: Duration) -> Result<()> {
         self.visible.set(false);
         self.fade_until.set(Some(Instant::now() + time));
-        fade(&self.root, None, 0.0, time, Duration::ZERO)?;
-        zoom(&self.root, None, 0.96, time)
+        fade(&self.root, None, 0.0, time, Duration::ZERO)
     }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
@@ -888,6 +959,13 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
 }
 
 pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_by(ease, v, from, to, time, delay)
+}
+/// Stays in sight for most of the time, for what should be seen leaving.
+pub fn fade_late(v: &impl Interface, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_by(|c| c.CreateCubicBezierEasingFunction(Vector2 { X: 0.4, Y: 0.0 }, Vector2 { X: 0.85, Y: 1.0 }), v, None, to, time, delay)
+}
+fn fade_by(ease: impl Fn(&Compositor) -> Result<CubicBezierEasingFunction>, v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
     let v: Visual = v.cast()?;
     if time.is_zero() {
         v.SetOpacity(to)?;
@@ -977,14 +1055,12 @@ mod tests {
     fn backdrop_params_differentiate_all_finishes() {
         let p = |finish, blur, dark| backdrop_params(GlassLook { finish, blur, tint: 0.5 }, 1.25, dark);
 
-        // Crystal: pure clear glass at low blur, strictly low opacity across entire slider range.
         assert_eq!(p(Finish::Crystal, 0.0, true).opacity, 0.0);
         assert_eq!(p(Finish::Crystal, 2.0, true).opacity, 0.0);
         assert!(p(Finish::Crystal, 18.0, true).opacity > 0.0 && p(Finish::Crystal, 18.0, true).opacity < 0.20);
         assert!(p(Finish::Crystal, 48.0, true).opacity < 0.30);
         assert_eq!(p(Finish::Crystal, 48.0, true).sigma, 0.0);
 
-        // Liquid: 0 px turns pure clear, > 0 px uses full opaque backdrop + rising Gaussian blur.
         assert_eq!(p(Finish::Liquid, 0.0, true).opacity, 0.0);
         assert_eq!(p(Finish::Liquid, 0.0, true).sigma, 0.0);
         assert_eq!(p(Finish::Liquid, 18.0, true).opacity, 1.0);
@@ -992,14 +1068,12 @@ mod tests {
         assert!(p(Finish::Liquid, 36.0, true).sigma > p(Finish::Liquid, 18.0, true).sigma);
         assert!(p(Finish::Liquid, 18.0, true).saturation > p(Finish::Classic, 18.0, true).saturation);
 
-        // Frosted: always opaque, heavier blur than Liquid, muted satin saturation (< 1.0).
         assert_eq!(p(Finish::Frosted, 0.0, true).opacity, 1.0);
         assert!(p(Finish::Frosted, 0.0, true).sigma > 0.0);
         assert!(p(Finish::Frosted, 18.0, true).sigma > p(Finish::Liquid, 18.0, true).sigma);
         assert!(p(Finish::Frosted, 18.0, true).saturation < 1.0);
         assert!(p(Finish::Frosted, 18.0, false).saturation < 1.0);
 
-        // Classic: opaque DWM backdrop with zero extra Gaussian blur.
         assert_eq!(p(Finish::Classic, 18.0, true).opacity, 1.0);
         assert_eq!(p(Finish::Classic, 18.0, true).sigma, 0.0);
     }
@@ -1019,14 +1093,15 @@ mod tests {
 
     #[test]
     fn shadow_pixels_is_strictly_zero_inside_glass_and_at_edges() {
-        for (reach, corner, drop, strength) in [(18.0f32, 24.0f32, 2.0f32, 0.76f32), (14.0, 20.0, 1.5, 0.64), (14.0, 11.0, 1.5, 0.68)] {
+        for (reach, corner, drop, strength) in [(18.0f32, 24.0f32, 2.0f32, 0.76f32), (14.0, 20.0, 1.5, 0.64), (14.0, 11.0, 1.5, 0.68), (14.0, 20.0, -1.5, 0.64)] {
+            let abs_drop = drop.abs();
             let lr = reach + corner;
-            let tb = reach + drop + corner;
+            let tb = reach + abs_drop + corner;
             let w = (lr * 2.0).round() as u32 + 2;
             let h = (tb * 2.0).round() as u32 + 2;
             let px = shadow_pixels(w, h, reach, corner, drop, strength);
 
-            let (gx0, gx1, gy0, gy1) = (reach, w as f32 - reach, reach, h as f32 - reach - drop);
+            let (gx0, gx1, gy0, gy1) = if drop >= 0.0 { (reach, w as f32 - reach, reach, h as f32 - reach - drop) } else { (reach, w as f32 - reach, reach + abs_drop, h as f32 - reach) };
             for y in 0..h {
                 for x in 0..w {
                     let a = alpha_at(&px, w, x, y);
@@ -1039,14 +1114,12 @@ mod tests {
                     }
                 }
             }
-            // Outside pixels directly beneath the bottom edge carry visible soft shadow.
             let mid_x = w / 2;
-            let below_y = (gy1 + 2.0) as u32;
-            assert!(alpha_at(&px, w, mid_x, below_y) > 0, "expected positive shadow outside glass bottom");
+            let out_y = if drop >= 0.0 { (gy1 + 2.0) as u32 } else { (gy0 - 2.0) as u32 };
+            assert!(alpha_at(&px, w, mid_x, out_y) > 0, "expected positive shadow outside glass edge");
 
-            // Weaker strength yields strictly softer shadow.
             let softer = shadow_pixels(w, h, reach, corner, drop, strength * 0.4);
-            assert!(alpha_at(&softer, w, mid_x, below_y) < alpha_at(&px, w, mid_x, below_y));
+            assert!(alpha_at(&softer, w, mid_x, out_y) < alpha_at(&px, w, mid_x, out_y));
         }
     }
 

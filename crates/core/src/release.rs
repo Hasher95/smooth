@@ -5,8 +5,8 @@ use std::fmt;
 
 /// Where releases come from.
 pub const REPO: &str = "fursonek/smooth";
-/// The file of a release that is the program.
-const FILE: &str = "smooth.exe";
+/// The file of a release that is the program, for this processor. Older copies know the first name only.
+const FILE: &str = if cfg!(target_arch = "aarch64") { "smooth-arm64.exe" } else { "smooth.exe" };
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -158,7 +158,7 @@ mod tests {
             "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/fursonek/smooth/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
-                "name": "smooth.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                "name": FILE, "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
                 "url": "https://api.github.com/repos/fursonek/smooth/releases/assets/1",
                 "browser_download_url": "https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe",
             }],
@@ -166,6 +166,9 @@ mod tests {
         change(&mut v);
         read(&v.to_string())
     }
+
+    /// The program for the other kind of processor.
+    const OTHER: &str = if cfg!(target_arch = "aarch64") { "smooth.exe" } else { "smooth-arm64.exe" };
 
     #[test]
     fn versions() {
@@ -184,11 +187,20 @@ mod tests {
         assert!(r.sum.starts_with("ba7816bf"));
         assert_eq!(r.notes, [Note::Head("New".into()), Note::Item("Updates from the program itself, with notes".into()), Note::Item("Second".into()), Note::Text("Thanks!".into())]);
     }
+    #[test]
+    fn each_processor_gets_its_own_file() {
+        let r = answer(|v| {
+            let mut other = v["assets"][0].clone();
+            (other["name"], other["size"]) = (OTHER.into(), 1.into());
+            v["assets"].as_array_mut().unwrap().insert(0, other);
+        });
+        assert_eq!(r.unwrap().size, 3_000_000);
+    }
     /// Whatever cannot be checked, or comes from somewhere else, is not offered.
     #[test]
     fn not_a_release() {
         assert_eq!(answer(|v| v["prerelease"] = true.into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth-arm64.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["name"] = OTHER.into()), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);

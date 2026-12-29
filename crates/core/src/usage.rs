@@ -143,7 +143,12 @@ pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
 }
 
 fn num(v: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()))
+    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok())).filter(|n| n.is_finite())
+}
+
+/// Percentages are drawn as f32; a finite f64 can still overflow that type.
+fn percentage(v: &Value, keys: &[&str]) -> Option<f32> {
+    num(v, keys).map(|n| n as f32).filter(|n| n.is_finite())
 }
 /// Whole seconds, within reason: what is read may be anything.
 fn secs(n: f64) -> i64 {
@@ -163,7 +168,9 @@ fn moment(v: &Value) -> Option<i64> {
     let part = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let mut t = day.days() * DAY;
     if s.len() > 10 {
-        t += part(11..13)? * 3600 + part(14..16)? * 60 + part(17..19).unwrap_or(0);
+        // In 12:30+05:30 the digits at 17..19 belong to the offset.
+        let seconds = if s.as_bytes().get(16) == Some(&b':') { part(17..19)? } else { 0 };
+        t += part(11..13)? * 3600 + part(14..16)? * 60 + seconds;
     }
     // `+02:00` at the end.
     let zone = s.len().checked_sub(6).and_then(|i| s.get(i..)).filter(|z| s.len() > 19 && z.starts_with(['+', '-']) && z.as_bytes()[3] == b':');
@@ -180,20 +187,17 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     let limits = v.get("rate_limits")?;
     let win = |k: &str, length: i64| {
         let w = limits.get(k)?;
-        Some(Window { label: String::new(), used: num(w, &["used_percentage"])? as f32, resets_at: secs(num(w, &["resets_at"])?), length })
+        Some(Window { label: String::new(), used: percentage(w, &["used_percentage"])?, resets_at: secs(num(w, &["resets_at"])?), length })
     };
     let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
-/// Session files arrive in descending modification order. A later write can be
-/// unrelated to limits, so compare the readings themselves until no newer one can fit.
+/// The time of a session file says little: what was written last can be about something else, and Windows may still show an
+/// older time than what is in it already. So the readings themselves are compared.
 pub fn newest_codex<T>(files: &[(i64, T)], signed_in: Option<i64>, read: impl Fn(&T) -> Option<Vec<u8>>) -> Option<Plan> {
     let mut best: Option<Plan> = None;
     for (at, file) in files {
-        if signed_in.is_some_and(|t| *at <= t) || best.as_ref().is_some_and(|p| p.seen >= *at) {
-            break;
-        }
         let Some(bytes) = read(file) else { continue };
         // File timestamps alone cannot establish which side of a sign-in a reading belongs to.
         let fallback = if signed_in.is_some() { 0 } else { *at };
@@ -239,7 +243,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
             let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t))).unwrap_or(0);
-            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])? as f32, resets_at, length: long });
+            windows.push(Window { label: String::new(), used: percentage(w, &["used_percent", "usedPercent"])?, resets_at, length: long });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
     })
@@ -261,7 +265,7 @@ pub fn t3(json: &str) -> Option<Plan> {
             let label = w.get("label").and_then(Value::as_str).unwrap_or_default();
             Some(Window {
                 label: if ["", "Session", "Weekly", "Monthly", "Overall"].contains(&label) { String::new() } else { label.into() },
-                used: num(w, &["usedPercent"])? as f32,
+                used: percentage(w, &["usedPercent"])?,
                 resets_at: w.get("resetsAt").and_then(moment).unwrap_or(0),
                 length: length(num(w, &["windowDurationMins"])),
             })
@@ -327,6 +331,28 @@ mod tests {
         Window { label: String::new(), used, resets_at, length }
     }
     #[test]
+    fn ignores_nonfinite_custom_usage() {
+        let json = r#"{"accounts":[{"name":"Phone","windows":[{"label":"Broken","used":"NaN"},{"label":"Battery","used":"42.5"}]},{"name":"Broken","windows":[{"used":"inf"},{"used":"-Infinity"}]}]}"#;
+        let plans = own(json, "local.json", 100);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].name, "Phone");
+        assert_eq!(plans[0].windows.len(), 1);
+        assert_eq!(plans[0].windows[0].used, 42.5);
+        assert_eq!(plans[0].main(Number::Fullest, 100).unwrap().used, 42.5);
+    }
+    #[test]
+    fn ignores_unrepresentable_provider_usage() {
+        let claude_json = r#"{"rate_limits":{"five_hour":{"used_percentage":"NaN","resets_at":1000},"seven_day":{"used_percentage":1e100,"resets_at":2000}}}"#;
+        assert_eq!(claude(claude_json, 100), None);
+        let codex_old = r#"{"payload":{"rate_limits":{"primary":{"used_percent":"12.5","resets_at":400}}}}"#;
+        let codex_new = r#"{"payload":{"rate_limits":{"primary":{"used_percent":"inf","resets_at":600}}}}"#;
+        assert_eq!(codex(&format!("{codex_old}\n{codex_new}"), 100).unwrap().windows, [win(12.5, 400, 18000)]);
+        let t3_json = r#"{"driver":"cursor","usageLimits":{"windows":[{"label":"Weekly","usedPercent":1e100},{"label":"Session","usedPercent":"20"}]}}"#;
+        let p = t3(t3_json).unwrap();
+        assert_eq!(p.windows.len(), 1);
+        assert_eq!(p.windows[0].used, 20.0);
+    }
+    #[test]
     fn reads_claude() {
         let p = claude(r#"{"model":{},"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":1000},"seven_day":{"used_percentage":58.5,"resets_at":2000}}}"#, 5).unwrap();
         assert_eq!(p.windows, [win(34.0, 1000, 18000), win(58.5, 2000, 7 * DAY)]);
@@ -360,6 +386,15 @@ mod tests {
     fn reads_the_last_codex_line() {
         let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
+    }
+    #[test]
+    fn a_newer_reading_counts_even_in_a_file_that_looks_older() {
+        let line = |at: i64, used: i64| format!(r#"{{"timestamp":{at},"payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":{used},"resets_at":700}}}}}}}}"#);
+        let files = [(300, line(100, 10)), (50, line(200, 20))];
+        for signed_in in [None, Some(150)] {
+            let p = newest_codex(&files, signed_in, |s| Some(s.clone().into_bytes())).unwrap();
+            assert_eq!((p.seen, p.windows[0].used), (200, 20.0));
+        }
     }
     #[test]
     fn switching_accounts_waits_for_a_new_reading() {
@@ -427,6 +462,10 @@ mod tests {
     fn knows_moments() {
         let m = |s: &str| moment(&Value::String(s.into()));
         assert_eq!(m("1970-01-01T02:00:00+02:00"), Some(0));
+        assert_eq!(m("1970-01-01T05:30+05:30"), Some(0));
+        assert_eq!(m("1969-12-31T16:00-08:00"), Some(0));
+        assert_eq!(m("1970-01-01T05:30:07+05:30"), Some(7));
+        assert_eq!(m("1970-01-01T00:01Z"), Some(60));
         assert_eq!(m("1970-01-01T00:00:05.250Z"), Some(5));
         assert_eq!(moment(&serde_json::json!(1_700_000_000_000i64)), Some(1_700_000_000));
         assert_eq!((m("soon"), m("1970-01-01T"), m("ąęśćżźółnń")), (None, None, None));

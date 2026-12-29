@@ -48,6 +48,8 @@ fn shared(folder: &str) -> bool {
     let v: Vec<&str> = folder.split('\\').collect();
     v.len() < 2 || v.len() == 3 && v[1] == "users" || all.contains(v.last().unwrap()) || v[1] == "windows"
 }
+/// "Version" in our languages, without accents and in small letters.
+const VERSION: [&str; 11] = ["version", "versione", "versao", "verze", "verzio", "wersja", "версия", "surum", "版本", "バージョン", "버전"];
 /// The name without what changes from version to version: `7-Zip 24.08 (x64)` → `7-zip`.
 fn plain(name: &str) -> String {
     let (mut s, mut depth) = (String::new(), 0);
@@ -62,7 +64,7 @@ fn plain(name: &str) -> String {
     let extra = |w: &&str| {
         let v = w.trim_start_matches('v');
         let number = v.contains('.') && v.chars().all(|c| c.is_ascii_digit() || c == '.');
-        !number && !["x64", "x86", "64-bit", "32-bit", "version", "wersja", "-"].contains(w)
+        !number && !["x64", "x86", "64-bit", "32-bit", "-"].contains(w) && !VERSION.contains(w)
     };
     let s = s.split_whitespace().filter(extra).collect::<Vec<_>>().join(" ");
     s.strip_prefix("microsoft ").map(String::from).unwrap_or(s)
@@ -177,6 +179,14 @@ mod tests {
         // The folder of all programs says nothing about any of them.
         assert_eq!(found(&l, "Paint", r"C:\Program Files\Paint\paint.exe"), None);
         assert_eq!(found(&l, "Paint", ""), None);
+    }
+    #[test]
+    fn the_word_version_in_every_language() {
+        for l in crate::i18n::locales() {
+            let word = l.text("Version");
+            // It is two words in Vietnamese.
+            assert!(word.contains(' ') || plain(&format!("Dock {word} 3.1")) == "dock", "{}: {word}", l.code);
+        }
     }
     #[test]
     fn the_neighbour_is_left_alone() {

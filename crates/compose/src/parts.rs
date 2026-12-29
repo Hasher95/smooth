@@ -1,14 +1,14 @@
 //! Small things that move on top of painted content. The compositor runs all of them; once
 //! started they cost the program nothing. Sizes are physical pixels.
 use crate::gfx::{Gfx, Layer};
-use crate::glass::{fade, go, put, span, ui_color};
+use crate::glass::{fade, go, put, single, span, ui_color};
 use crate::painter::TextStyle;
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
@@ -36,13 +36,25 @@ pub fn glide(v: &impl Interface, x: f32, y: f32, on: Option<Spring>) -> Result<(
     }
 }
 
+/// Let a visual go on up or down as fast as it was pushed, in pixels per second.
+pub fn push(v: &impl Interface, y: f32, speed: f32, s: Spring) -> Result<()> {
+    let v: CompositionObject = v.cast()?;
+    let a = v.Compositor()?.CreateSpringScalarAnimation()?;
+    a.SetDampingRatio(s.zeta)?;
+    a.SetPeriod(span(s.period()))?;
+    a.SetInitialVelocity(speed)?;
+    a.SetFinalValue(&single(y)?)?;
+    v.StartAnimation(h!("Offset.Y"), &a)
+}
+
 /// A rounded outline or highlight that glides from place to place.
 pub struct Frame {
     pub visual: ShapeVisual,
     geo: CompositionRoundedRectangleGeometry,
     shape: CompositionSpriteShape,
     line: f32,
-    at: Cell<Option<Rect>>,
+    /// Where it stands, and until when it can be seen if it is on its way out.
+    at: Cell<Option<(Rect, Option<Instant>)>>,
 }
 
 impl Frame {
@@ -71,11 +83,19 @@ impl Frame {
         }
     }
     pub fn at(&self) -> Option<Rect> {
-        self.at.get()
+        self.at.get().filter(|a| a.1.is_none()).map(|a| a.0)
     }
-    /// Glides when it is already showing, otherwise appears in place.
+    /// The same, or where it is just fading.
+    pub fn seen(&self) -> Option<Rect> {
+        self.at.get().filter(|a| a.1.is_none_or(|end| Instant::now() < end)).map(|a| a.0)
+    }
+    /// Glides when it can be seen, otherwise appears in place.
     pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        let was = self.at.replace(Some(r));
+        let (was, shown) = (self.seen(), self.at().is_some());
+        self.at.set(Some((r, None)));
+        if !shown {
+            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
+        }
         if was == Some(r) {
             return Ok(());
         }
@@ -91,9 +111,6 @@ impl Frame {
                 Self::parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
             }
         }
-        if was.is_none() {
-            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
-        }
         Ok(())
     }
     fn shape_to(&self, a: Rect, on: Spring) -> Result<()> {
@@ -105,16 +122,23 @@ impl Frame {
     /// Draw in by `by` under a finger, and out again with 0.
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
         let i = self.line / 2.0 + by;
-        match (self.at.get(), on) {
+        match (self.at(), on) {
             (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
             _ => Ok(()),
         }
     }
     pub fn hide(&self, time: Duration) -> Result<()> {
-        if self.at.take().is_some() {
-            fade(&self.visual, None, 0.0, time, Duration::ZERO)?;
+        self.hide_after(time, Duration::ZERO)
+    }
+    /// Wait a little before it fades: on the way over the gap to the next place it should not blink.
+    pub fn hide_after(&self, time: Duration, wait: Duration) -> Result<()> {
+        let Some((r, end)) = self.at.get() else { return Ok(()) };
+        let gone = Instant::now() + wait + time;
+        if end.is_some_and(|t| t <= gone) {
+            return Ok(());
         }
-        Ok(())
+        self.at.set(Some((r, Some(gone))));
+        fade(&self.visual, None, 0.0, time, wait)
     }
 }
 
@@ -122,7 +146,7 @@ impl Frame {
 pub struct Wave {
     pub visual: ShapeVisual,
     props: CompositionPropertySet,
-    brush: CompositionColorBrush,
+    shapes: Vec<CompositionSpriteShape>,
 }
 const BAR: [&HSTRING; 5] = [h!("a"), h!("b"), h!("c"), h!("d"), h!("e")];
 
@@ -133,9 +157,9 @@ impl Wave {
         visual.SetSize(v2(r.w, r.h))?;
         visual.SetOffset(v3(r.x, r.y))?;
         let props = c.CreatePropertySet()?;
-        let brush = c.CreateColorBrushWithColor(ui_color(col))?;
         let step = r.w / BAR.len() as f32;
         let w = (step * 0.62).round().max(2.0);
+        let mut shapes = vec![];
         for (i, n) in BAR.iter().enumerate() {
             props.InsertScalar(n, 0.0)?;
             let geo = c.CreateRoundedRectangleGeometry()?;
@@ -148,22 +172,16 @@ impl Wave {
                 geo.StartAnimation(name, &e)?;
             }
             let s = c.CreateSpriteShapeWithGeometry(&geo)?;
-            s.SetFillBrush(&brush)?;
             visual.Shapes()?.Append(&s)?;
+            shapes.push(s);
         }
-        Ok(Wave { visual, props, brush })
+        let w = Wave { visual, props, shapes };
+        w.color(gfx, col)?;
+        Ok(w)
     }
-    pub fn color(&self, gfx: &Gfx, col: Color, time: Duration) -> Result<()> {
-        let target = ui_color(col);
-        if time.is_zero() {
-            self.brush.SetColor(target)
-        } else {
-            let c = &gfx.compositor;
-            let a = c.CreateColorKeyFrameAnimation()?;
-            a.InsertKeyFrameWithEasingFunction(1.0, target, &crate::glass::ease(c)?)?;
-            a.SetDuration(span(time))?;
-            self.brush.StartAnimation(h!("Color"), &a)
-        }
+    pub fn color(&self, gfx: &Gfx, col: Color) -> Result<()> {
+        let b = gfx.compositor.CreateColorBrushWithColor(ui_color(col))?;
+        self.shapes.iter().try_for_each(|s| s.SetFillBrush(&b))
     }
     /// Loudness of each bar, 0–1; it is reached in `time`.
     pub fn set(&self, levels: &[f32; 5], time: Duration) -> Result<()> {
@@ -220,6 +238,52 @@ impl Marquee {
         a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
         line.brush().StartAnimation(h!("Offset.X"), &a)?;
         Ok(Marquee { visual, _text: line, _mask: mask })
+    }
+}
+
+/// One line of text that gives way to the next: the old one rises and fades while the new one comes up into its place.
+pub struct Verse {
+    pub visual: ContainerVisual,
+    line: Option<Layer>,
+    /// The one on its way out, kept until the next takes its turn.
+    gone: Option<Layer>,
+}
+impl Verse {
+    pub fn new(gfx: &Gfx, r: Rect) -> Result<Verse> {
+        let c = &gfx.compositor;
+        let visual = c.CreateContainerVisual()?;
+        visual.SetSize(v2(r.w, r.h))?;
+        visual.SetOffset(v3(r.x, r.y))?;
+        visual.SetClip(&c.CreateInsetClip()?)?;
+        Ok(Verse { visual, line: None, gone: None })
+    }
+    /// `on` and `time` are the way it moves and fades; without a spring the text is simply replaced.
+    pub fn show(&mut self, gfx: &Rc<Gfx>, scale: f32, text: &str, style: TextStyle, on: Option<Spring>, time: Duration) -> Result<()> {
+        let size = self.visual.Size()?;
+        let kids = self.visual.Children()?;
+        let new = gfx.layer()?;
+        new.paint(size.X / scale, size.Y / scale, scale, |p| p.text(text, p.area(), style))?;
+        if let Some(old) = self.gone.take() {
+            kids.Remove(&old.visual)?;
+        }
+        let far = (size.Y * 0.7).round();
+        let moves = on.filter(|_| self.line.is_some());
+        if let Some(old) = self.line.take() {
+            if moves.is_some() {
+                go(&old.visual, h!("Offset.Y"), None, -far, moves, Duration::ZERO)?;
+                fade(&old.visual, None, 0.0, time, Duration::ZERO)?;
+                self.gone = Some(old);
+            } else {
+                kids.Remove(&old.visual)?;
+            }
+        }
+        kids.InsertAtTop(&new.visual)?;
+        if moves.is_some() {
+            go(&new.visual, h!("Offset.Y"), Some(far), 0.0, moves, Duration::ZERO)?;
+            fade(&new.visual, Some(0.0), 1.0, time, Duration::ZERO)?;
+        }
+        self.line = Some(new);
+        Ok(())
     }
 }
 

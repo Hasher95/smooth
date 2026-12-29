@@ -1,13 +1,14 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
 use crate::Post;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
+use windows_future::{AsyncStatus, IAsyncOperation};
 
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
@@ -26,7 +27,8 @@ pub struct Track {
     pub can_next: bool,
     pub can_prev: bool,
     pub can_seek: bool,
-    /// How many apps offer something to play.
+    /// Its place among all that offer something to play, and how many these are.
+    pub source: Option<usize>,
     pub sources: usize,
 }
 impl Track {
@@ -46,8 +48,9 @@ impl PartialEq for Track {
             (a, b) => a.is_none() && b.is_none(),
         };
         same_cover
-            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek, self.sources)
-                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek, o.sources)
+            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek)
+                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek)
+            && (self.source, self.sources) == (o.source, o.sources)
             && (self.now() - o.now()).abs() < 1.5
     }
 }
@@ -64,8 +67,8 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64),
-    /// Follow the next app that has something to play.
-    Other,
+    /// Follow the one in this place.
+    Source(usize),
     Players,
     Preview(u64, Button),
 }
@@ -152,19 +155,88 @@ impl Drop for Transport {
     }
 }
 
+/// What Windows announced since the last look.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct News {
+    sessions: bool,
+    players: bool,
+    song: bool,
+}
+/// Players announce every change several times over, and Windows does it on threads of its own that are still busy with the session
+/// when the first word arrives. So let it finish before asking the same session about it.
+const SETTLE: Duration = Duration::from_millis(40);
+
+/// All the news of a moment, up to the first thing the user wants, which does not wait.
+fn gather(first: Cmd, rx: &Receiver<Cmd>) -> (News, Option<Cmd>) {
+    let (mut news, mut next, until) = (News::default(), first, Instant::now() + SETTLE);
+    loop {
+        match next {
+            Cmd::Sessions => news.sessions = true,
+            Cmd::Players => news.players = true,
+            Cmd::Song => news.song = true,
+            Cmd::Changed => {}
+            wish => return (news, Some(wish)),
+        }
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(c) => next = c,
+            Err(_) => return (news, None),
+        }
+    }
+}
+
+/// The answer of a player or of Windows. One that hangs must not keep this thread for ever.
+fn answer<T: RuntimeType + 'static>(asked: Result<IAsyncOperation<T>>) -> Result<T> {
+    let (asked, until) = (asked?, Instant::now() + Duration::from_secs(3));
+    while asked.Status()? == AsyncStatus::Started {
+        if Instant::now() > until {
+            let _ = asked.Cancel();
+            return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    asked.GetResults()
+}
+/// Windows refuses while players come and go. Without another try there would be no music until the next start.
+fn manager() -> Option<Manager> {
+    [0, 1, 2, 5, 15, 60, 300].into_iter().find_map(|wait| {
+        std::thread::sleep(Duration::from_secs(wait));
+        answer(Manager::RequestAsync()).ok()
+    })
+}
+
 const TICKS: f64 = 1e7;
 
 fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
-    let s = r.OpenReadAsync().ok()?.join().ok()?;
-    let n = s.Size().ok()?;
-    if n == 0 || n > 20_000_000 {
-        return None;
-    }
+    let s = answer(r.OpenReadAsync()).ok()?;
     let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    rd.LoadAsync(n as u32).ok()?.join().ok()?;
-    let mut b = vec![0u8; n as usize];
-    rd.ReadBytes(&mut b).ok()?;
-    image::decode(&b, 400).ok()
+    // Some players do not know the size beforehand, or hand it over in pieces.
+    let mut b = vec![];
+    loop {
+        let (at, n) = (b.len(), answer::<u32>(rd.LoadAsync(1 << 16).and_then(|a| a.cast())).ok()? as usize);
+        if n == 0 {
+            return image::decode(&b, 400).ok();
+        }
+        if at + n > 20_000_000 {
+            return None;
+        }
+        b.resize(at + n, 0);
+        rd.ReadBytes(&mut b[at..]).ok()?;
+    }
+}
+
+static QUIET: Mutex<Vec<String>> = Mutex::new(vec![]);
+/// These players only come up when no other one plays. `Cmd::Sessions` makes it count at once.
+pub fn quiet(players: &[String]) {
+    *QUIET.lock().unwrap() = players.to_vec();
+}
+/// Whose music to follow. Windows says who is `current`; if that is a quiet one, whoever plays comes first, or the one `before`.
+fn follow<'a>(current: &'a str, before: &'a str, players: &'a [Player], quiet: &[String]) -> &'a str {
+    let loud = |p: &&Player| !quiet.contains(&p.app);
+    if !quiet.iter().any(|q| q == current) {
+        return current;
+    }
+    let plays = players.iter().filter(loud).find(|p| p.playing);
+    plays.or_else(|| players.iter().filter(loud).find(|p| p.app == before)).map_or(current, |p| &p.app)
 }
 
 struct Watch {
@@ -197,7 +269,19 @@ impl Drop for Watch {
     }
 }
 
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
+fn name(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default()
+}
+/// The place of a player among all of them. Windows may hand out another object for the same one; then its name tells, if it is
+/// the only one of that name. A browser can have several.
+fn place<T: PartialEq>(all: &[T], one: &T, app: &str, name: impl Fn(&T) -> String) -> Option<usize> {
+    all.iter().position(|x| x == one).or_else(|| {
+        let mut same = (0..all.len()).filter(|i| name(&all[*i]) == app);
+        same.next().filter(|_| same.next().is_none())
+    })
+}
+
+fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), all: &[Session]) -> Result<Track> {
     let i = s.GetPlaybackInfo()?;
     let c = i.Controls()?;
     let t = s.GetTimelineProperties()?;
@@ -208,7 +292,7 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
     Ok(Track {
-        app: s.SourceAppUserModelId()?.to_string(),
+        app: name(s),
         title: song.0.clone(),
         artist: song.1.clone(),
         cover: song.2.clone(),
@@ -219,7 +303,8 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
         can_next: c.IsNextEnabled()?,
         can_prev: c.IsPreviousEnabled()?,
         can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
-        sources,
+        source: place(all, s, &name(s), name),
+        sources: all.len(),
     })
 }
 
@@ -227,7 +312,7 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
+        let Some(m) = manager() else { return };
         let send = own.clone();
         let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
             let _ = send.send(Cmd::Sessions);
@@ -239,68 +324,93 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             Ok(())
         }));
         let mut watch: Option<Watch> = None;
-        let mut picked: Option<String> = None;
+        let mut picked: Option<(Session, String)> = None;
         let mut song = (String::new(), String::new(), None);
+        // Has a missing cover been asked for a second time?
+        let mut again = false;
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
+        let (mut news, mut wish) = (News { sessions: true, ..Default::default() }, None);
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
         let mut all: Vec<Session> = vec![];
         loop {
-            if cmd == Cmd::Sessions {
+            if news.sessions {
                 all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-                // A stale preview click must never control a replacement session.
+                // Windows also says so when only the current player changes: a session that is still there keeps its key
+                // and its subscription. A stale preview click must never control a replacement session.
+                let mut old = std::mem::take(&mut transports);
                 transports = all
                     .iter()
-                    .filter_map(|s| {
-                        sequence += 1;
-                        Transport::new(sequence, s.clone(), &own).ok()
+                    .filter_map(|s| match old.iter().position(|t: &Transport| t.session == *s) {
+                        Some(i) => Some(old.swap_remove(i)),
+                        None => {
+                            sequence += 1;
+                            Transport::new(sequence, s.clone(), &own).ok()
+                        }
                     })
                     .collect();
             }
-            if let Cmd::Preview(key, button) = cmd {
+            if let Some(Cmd::Preview(key, button)) = wish {
                 if let Some(p) = transports.iter().find(|p| p.key == key) {
                     let _ = p.press(button);
                 }
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Players) {
+            if news.sessions || news.players {
                 let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
                 if players != next {
                     players = next;
                     post_players(players.clone());
                 }
             }
-            let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if cmd == Cmd::Other && all.len() > 1 {
-                let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
-                picked = Some(name(&all[(at + 1) % all.len()]));
-            }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                let chosen = picked.as_ref().and_then(|p| all.iter().find(|s| name(s) == *p).cloned()).or_else(|| m.GetCurrentSession().ok());
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
+            let other = match wish {
+                Some(Cmd::Source(i)) => all.get(i).map(|s| (s.clone(), name(s))),
+                _ => None,
+            };
+            let turn = other.is_some();
+            picked = other.or(picked);
+            let quiet = QUIET.lock().unwrap().clone();
+            if news.sessions || turn || watch.is_none() || news.players && !quiet.is_empty() {
+                let of = |app: &str| all.iter().find(|s| name(s) == app).cloned();
+                let before = watch.as_ref().map(|w| name(&w.session)).unwrap_or_default();
+                let chosen = picked.as_ref().and_then(|(s, app)| Some(all[place(&all, s, app, name)?].clone())).or_else(|| {
+                    let current = m.GetCurrentSession().ok()?;
+                    let id = name(&current);
+                    let app = follow(&id, &before, &players, &quiet);
+                    if app == id {
+                        Some(current)
+                    } else {
+                        of(app)
+                    }
+                });
+                // Without news of sessions they are the ones they were, whatever object Windows hands out for them.
+                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c || !news.sessions && !turn && name(c) == before);
                 if !same {
                     watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    cmd = Cmd::Song;
+                    news.song = true;
                 }
             }
             if let Some(w) = &watch {
                 let s = &w.session;
-                let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
-                    Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
+                let _ = match wish {
+                    Some(Cmd::Toggle) => s.TryTogglePlayPauseAsync().map(|_| ()),
+                    Some(Cmd::Next) => s.TrySkipNextAsync().map(|_| ()),
+                    Some(Cmd::Prev) => s.TrySkipPreviousAsync().map(|_| ()),
+                    Some(Cmd::Seek(t)) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
                     _ => Ok(()),
                 };
-                if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
+                if !(news.song || again || song.0.is_empty()) && song.2.is_none() {
+                    (news.song, again) = (true, true);
+                }
+                if news.song {
+                    if let Ok(p) = answer(s.TryGetMediaPropertiesAsync()) {
                         let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
                         let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
                         let new = p.Thumbnail().ok().and_then(|t| cover(&t));
                         // Keep the same picture object when nothing changed, so nothing is redrawn.
                         let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
                         if !keep {
+                            again &= song.0 == title && song.1 == artist;
                             song = (title, artist, new.map(Arc::new));
                         }
                     }
@@ -308,23 +418,52 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
             } else {
                 song = Default::default();
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
+            let now = watch.as_ref().and_then(|w| read(&w.session, &song, &all).ok()).filter(|t| !t.title.is_empty());
             if now != last {
                 last = now.clone();
                 post(now);
             }
-            cmd = match rx.recv() {
-                Ok(c) => c,
+            (news, wish) = match rx.recv() {
+                Ok(c) => gather(c, &rx),
                 Err(_) => break,
             };
-            // Players announce every change several times over.
-            while cmd == Cmd::Changed {
-                match rx.try_recv() {
-                    Ok(c) => cmd = c,
-                    Err(_) => break,
-                }
-            }
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_quiet_player_leaves_the_place_to_another() {
+        let player = |app: &str, playing| Player { key: 0, app: app.into(), playing, can_play_pause: true, can_prev: true, can_next: true };
+        let quiet = ["video".to_string()];
+        let both = [player("video", true), player("songs", true)];
+        assert_eq!(follow("video", "", &both, &[]), "video");
+        assert_eq!(follow("video", "", &both, &quiet), "songs");
+        assert_eq!(follow("songs", "", &both, &quiet), "songs");
+        // Paused, it stays until something else plays.
+        let paused = [player("video", true), player("songs", false), player("radio", false)];
+        assert_eq!(follow("video", "songs", &paused, &quiet), "songs");
+        assert_eq!(follow("video", "", &paused, &quiet), "video");
+    }
+    #[test]
+    fn a_player_is_found_by_its_name_only_if_that_is_its_own() {
+        let name = |s: &(i32, &str)| s.1.to_string();
+        let all = [(1, "browser"), (2, "browser"), (3, "songs")];
+        assert_eq!(place(&all, &(2, "browser"), "browser", name), Some(1));
+        assert_eq!(place(&all, &(7, "songs"), "songs", name), Some(2));
+        assert_eq!(place(&all, &(7, "browser"), "browser", name), None);
+        assert_eq!(place(&all, &(7, "radio"), "radio", name), None);
+    }
+    #[test]
+    fn news_come_together_and_wishes_at_once() {
+        let (tx, rx) = channel();
+        [Cmd::Players, Cmd::Changed, Cmd::Song, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
+        assert_eq!(gather(Cmd::Changed, &rx), (News { players: true, song: true, sessions: false }, None));
+        [Cmd::Toggle, Cmd::Changed].iter().for_each(|c| tx.send(*c).unwrap());
+        assert_eq!(gather(Cmd::Sessions, &rx), (News { sessions: true, ..Default::default() }, Some(Cmd::Toggle)));
+        assert_eq!(rx.try_recv(), Ok(Cmd::Changed), "what came later is still there");
+    }
 }

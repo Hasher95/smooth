@@ -1,7 +1,7 @@
 //! Fetching documents, and new versions of the program.
 use std::ffi::c_void;
 use windows::core::*;
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{ERROR_FILE_TOO_LARGE, E_INVALIDARG};
 use windows::Win32::Networking::WinHttp::*;
 
 struct Handle(*mut c_void);
@@ -25,19 +25,19 @@ impl Drop for Handle {
 const LIMIT: usize = 8 << 20;
 const POST_LIMIT: usize = 2 << 20;
 
+/// Strict loopback check for local OpenAI-compatible servers (e.g. Ollama, LM Studio).
 fn is_loopback_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
 }
 
-/// Sends a JSON `GET` request and returns `(status_code, body_text)` for any HTTP status so callers
-/// can surface API error payloads. Only HTTPS is permitted unless `allow_loopback_http` is set for
-/// a strict loopback host (`localhost`, `127.0.0.1`, `::1`).
+/// Sends an HTTP GET with custom headers and returns `(status_code, body_text)` without failing on
+/// non-200 responses so callers can surface API error payloads.
 pub fn get_json(url: &str, headers: &[(&str, &str)], allow_loopback_http: bool) -> Result<(u32, String)> {
     request_json(w!("GET"), url, headers, None, allow_loopback_http)
 }
 
-/// Sends a JSON `POST` request and returns `(status_code, body_text)` for any HTTP status so callers
+/// Sends a JSON POST with custom headers and returns `(status_code, body_text)` so callers
 /// can surface API error payloads. Only HTTPS is permitted unless `allow_loopback_http` is set for
 /// a strict loopback host (`localhost`, `127.0.0.1`, `::1`).
 pub fn post_json(url: &str, headers: &[(&str, &str)], body: &str, allow_loopback_http: bool) -> Result<(u32, String)> {
@@ -107,7 +107,11 @@ fn request_json(method: PCWSTR, url: &str, headers: &[(&str, &str)], body: Optio
 }
 
 pub fn get(url: &str) -> Result<String> {
-    fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
+    get_up_to(url, LIMIT)
+}
+/// The same for what may be longer.
+pub fn get_up_to(url: &str, limit: usize) -> Result<String> {
+    fetch(url, limit, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 /// The server has answered that there is no such thing.
 pub fn missing(e: &Error) -> bool {
@@ -117,7 +121,7 @@ fn status(code: u32) -> HRESULT {
     HRESULT(0x8019_0000u32 as i32 | code as i32)
 }
 
-/// Not more than about `limit` bytes. `so_far` hears how many there are.
+/// What is longer than `limit` bytes is an error: a part of it could be taken for the whole. `so_far` hears how many there are.
 pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
@@ -153,8 +157,11 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         loop {
             let mut n = 0;
             WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
-            if n == 0 || out.len() > limit {
+            if n == 0 {
                 break;
+            }
+            if out.len() + n as usize > limit {
+                return Err(ERROR_FILE_TOO_LARGE.into());
             }
             out.extend_from_slice(&b[..n as usize]);
             so_far(out.len());

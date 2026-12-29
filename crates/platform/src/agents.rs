@@ -1,10 +1,18 @@
-//! The threads of T3 Code, from the database it keeps on this computer. Nothing is written there.
+//! The threads of T3 Code, from the database it keeps on this computer, and the limits it knows. Nothing is written there.
 use crate::sqlite::Db;
+use crate::util::{read as text, reg_text, system, utf16};
 use smooth_core::agents::Row;
 use std::ffi::CStr;
 use std::fs::File;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::channel;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 /// The folder of T3 Code.
 pub fn root() -> Option<PathBuf> {
@@ -55,7 +63,86 @@ pub fn read(root: &Path) -> Option<Vec<Row>> {
 
 /// The address that shows a thread in T3 Code.
 pub fn link(root: &Path, thread: &str) -> Option<String> {
-    let env = std::fs::read_to_string(root.join(r"userdata\environment-id")).ok()?;
+    let env = text(root.join(r"userdata\environment-id"))?;
     let e = smooth_core::search::encode;
     Some(format!("t3code://threads/{}/{}", e(env.trim()), e(thread)))
+}
+
+/// The files in which T3 Code keeps the state of its providers, one for each. `None` when it has not been used on this
+/// computer. Takes a moment when it works in WSL, and WSL is only asked when somebody wants to see it.
+pub fn limits(wanted: bool) -> Option<Vec<String>> {
+    let root = root()?;
+    let wsl = text(root.join(r"userdata\desktop-settings.json")).and_then(|t| smooth_core::agents::wsl(&t));
+    let here = if wsl.as_ref().is_some_and(|w| w.only) { None } else { files(&root.join("caches")) };
+    let there = wsl.map(|w| if wanted { in_wsl(w.distro) } else { vec![] });
+    (here.is_some() || there.is_some()).then(|| here.into_iter().chain(there).flatten().collect())
+}
+fn files(dir: &Path) -> Option<Vec<String>> {
+    let mut v: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    v.sort();
+    Some(v.iter().filter_map(text).collect())
+}
+
+/// Each file with a zero after it.
+const CACHES: &str = r#"for f in "${T3CODE_HOME:-$HOME/.t3}"/caches/*.json; do cat "$f"; printf '\0'; done"#;
+/// What was read there, and when it was last tried.
+struct Kept {
+    distro: String,
+    files: Vec<String>,
+    at: Instant,
+}
+/// Asked at most every five minutes, as it starts two programs.
+fn in_wsl(distro: Option<String>) -> Vec<String> {
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    let Some(distro) = distro.or_else(usual) else { return vec![] };
+    let mut kept = KEPT.lock().unwrap();
+    let mut files = match kept.take().filter(|k| k.distro == distro) {
+        Some(k) if k.at.elapsed() < Duration::from_secs(290) => return kept.insert(k).files.clone(),
+        Some(k) => k.files,
+        None => vec![],
+    };
+    // To look into a distribution starts it. While it is off nothing changes there either.
+    let runs = ask(&["--list", "--running", "--quiet"]).is_some_and(|b| utf16(&b).lines().any(|l| l.trim().eq_ignore_ascii_case(&distro)));
+    if let Some(b) = runs.then(|| ask(&["-d", &distro, "--exec", "sh", "-c", CACHES])).flatten() {
+        files = String::from_utf8_lossy(&b).split('\0').filter(|t| !t.is_empty()).map(String::from).collect();
+    }
+    kept.insert(Kept { distro, files, at: Instant::now() }).files.clone()
+}
+/// The distribution Windows takes when nobody says which.
+fn usual() -> Option<String> {
+    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+    let id = reg_text(HKEY_CURRENT_USER, LXSS, "DefaultDistribution")?;
+    reg_text(HKEY_CURRENT_USER, &format!(r"{LXSS}\{id}"), "DistributionName")
+}
+/// What `wsl.exe` answers, if it does so in time, not at too great length, and all went well.
+fn ask(args: &[&str]) -> Option<Vec<u8>> {
+    const MOST: u64 = 8 << 20;
+    // With that variable its own words would not be UTF-16.
+    let mut c = Command::new(system("wsl.exe"));
+    c.args(args).env_remove("WSL_UTF8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut p = c.creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+    let out = p.stdout.take()?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut b = vec![];
+        let whole = out.take(MOST).read_to_end(&mut b).is_ok_and(|n| (n as u64) < MOST);
+        let _ = tx.send(whole.then_some(b));
+    });
+    let b = rx.recv_timeout(Duration::from_secs(10)).ok().flatten();
+    if b.is_none() {
+        let _ = p.kill();
+    }
+    p.wait().ok()?.success().then_some(b?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "needs T3 Code in WSL, and that it runs"]
+    fn limits_come_out_of_wsl() {
+        for v in [in_wsl(None), limits(true).unwrap()] {
+            assert!(v.iter().any(|t| smooth_core::usage::t3(t).is_some()), "{} files", v.len());
+        }
+    }
 }

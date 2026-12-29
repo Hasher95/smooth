@@ -1,13 +1,28 @@
 //! The desktop picture: which it is, what it looks like, and changing it.
 use crate::image::{self, Pixels};
-use crate::util::take;
+use crate::util::{take, thread};
+use crate::Post;
 use windows::core::*;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Shell::*;
 
 fn desktop() -> Result<IDesktopWallpaper> {
     unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }
+}
+
+/// The screen at a point of the desktop, by the name this interface has for it.
+fn monitor(d: &IDesktopWallpaper, x: i32, y: i32) -> Option<HSTRING> {
+    unsafe {
+        let all: Vec<HSTRING> = (0..d.GetMonitorDevicePathCount().ok()?).filter_map(|i| Some(HSTRING::from(take(d.GetMonitorDevicePathAt(i).ok()?)))).collect();
+        let rects: Vec<RECT> = all.iter().map(|m| d.GetMonitorRECT(m).unwrap_or_default()).collect();
+        rects.iter().position(|r| holds(r, x, y)).map(|i| all[i].clone())
+    }
+}
+fn holds(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
 /// The picture shown at a point of the desktop, or a plain colour if there is none.
@@ -19,18 +34,7 @@ pub fn current(x: i32, y: i32) -> Picture {
     let read = || -> Result<Picture> {
         unsafe {
             let d = desktop()?;
-            let mut path = String::new();
-            for i in 0..d.GetMonitorDevicePathCount()? {
-                let m = d.GetMonitorDevicePathAt(i)?;
-                let r: RECT = d.GetMonitorRECT(PCWSTR(m.0)).unwrap_or_default();
-                let here = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-                let p = if here { d.GetWallpaper(PCWSTR(m.0)).map(take).unwrap_or_default() } else { String::new() };
-                CoTaskMemFree(Some(m.0 as _));
-                if here {
-                    path = p;
-                    break;
-                }
-            }
+            let mut path = monitor(&d, x, y).and_then(|m| d.GetWallpaper(&m).ok()).map(take).unwrap_or_default();
             if path.is_empty() {
                 path = d.GetWallpaper(PCWSTR::null()).map(take).unwrap_or_default();
             }
@@ -78,8 +82,41 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
     Pixels { w, h, bgra: out }
 }
 
-pub fn set(path: &str) -> bool {
-    unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() }
+/// Reports possible wallpaper changes. Slideshow changes are not broadcast reliably, but Windows writes
+/// them to this registry key.
+pub fn watch(post: Post<()>) {
+    thread("desktop", move || unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!(r"Control Panel\Desktop"), None, KEY_NOTIFY, &mut k).is_err() {
+            return;
+        }
+        let Ok(e) = CreateEventW(None, false, false, None) else { return };
+        let arm = || RegNotifyChangeKeyValue(k, false, REG_NOTIFY_CHANGE_LAST_SET, Some(e), true).is_ok();
+        if !arm() {
+            return;
+        }
+        while WaitForSingleObject(e, INFINITE) == WAIT_OBJECT_0 {
+            // One change is written in several steps, so wait for it to settle.
+            loop {
+                if !arm() {
+                    return;
+                }
+                if WaitForSingleObject(e, 500) != WAIT_OBJECT_0 {
+                    break;
+                }
+            }
+            post(());
+        }
+    });
+}
+
+/// Change the picture of the screen at that point only.
+pub fn set(path: &str, x: i32, y: i32) -> bool {
+    let change = |d: IDesktopWallpaper| match monitor(&d, x, y) {
+        Some(m) => unsafe { d.SetWallpaper(&m, &HSTRING::from(path)) },
+        None => unsafe { d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path)) },
+    };
+    desktop().and_then(change).is_ok()
 }
 
 /// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.
@@ -114,4 +151,19 @@ pub fn choices(max: usize) -> Vec<String> {
     }
     out.truncate(max);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_point_belongs_to_one_screen() {
+        // A main screen above two others, as Windows numbers the desktop.
+        let screens = [(0, 0, 2560, 1440), (-640, 1440, 1280, 2520), (1280, 1440, 3200, 2520)].map(|(left, top, right, bottom)| RECT { left, top, right, bottom });
+        let at = |x, y| screens.iter().enumerate().filter(|(_, r)| holds(r, x, y)).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!([at(1280, 720), at(320, 1980), at(2240, 1980)], [[0], [1], [2]]);
+        assert_eq!((at(1279, 1440), at(1280, 1440)), (vec![1], vec![2]), "the edge between two screens");
+        assert!(at(-700, 0).is_empty());
+    }
 }

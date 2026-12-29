@@ -6,6 +6,8 @@
 //!
 //! The `@add_` lines are what somebody writes in that language when they add an appointment or a timer: words or phrases with
 //! commas between them. They are understood next to the English ones.
+//!
+//! `build.rs` packs the files. A language that is not in use costs a few kilobytes of the program and no memory.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -58,7 +60,32 @@ impl Rule {
     }
 }
 
+/// The way somebody may write it who leaves out the accents.
+pub fn without_accents(text: &str) -> String {
+    let one = |c| match c {
+        'ı' => 'i',
+        'ğ' => 'g',
+        c => crate::search::fold(c),
+    };
+    text.chars().map(one).collect()
+}
+
 type Phrases = Vec<&'static str>;
+/// One of the names of a month, in small letters.
+#[derive(Clone)]
+pub struct Month {
+    pub name: String,
+    pub without_accents: String,
+    pub short: bool,
+    /// Only written like this in a date, such as `stycznia`.
+    pub inflected: bool,
+}
+impl Month {
+    fn new(name: &str, short: bool) -> Month {
+        let name = name.to_lowercase();
+        Month { without_accents: without_accents(&name), name, short, inflected: false }
+    }
+}
 /// What somebody writes to add something, see `quickadd`.
 #[derive(Default)]
 pub struct Words {
@@ -69,6 +96,18 @@ pub struct Words {
     pub days: Vec<Phrases>,
     /// Those of the days that are also ordinary words.
     pub short: Phrases,
+    /// From January on.
+    pub months: Vec<Vec<Month>>,
+    /// The month stands before the day.
+    pub month_first: bool,
+    /// Written behind the number of a day, such as `th` in `5th`.
+    pub ordinals: Phrases,
+    /// Between the day and the month, or the month and the year: `5 de enero`.
+    pub of: Phrases,
+    /// Go with a date like the joiners, but mean something else in front of other days and times: `no dia 5 de março`.
+    pub date_joiners: Phrases,
+    /// Behind a year: `2028 года`.
+    pub year: Phrases,
     /// Stand before a day or a time and go with it, such as "on".
     pub joiners: Phrases,
     /// Those of them that only stand before a time.
@@ -77,6 +116,8 @@ pub struct Words {
     pub pm: Phrases,
     /// Between the hour and the minutes, or after the hour, such as `h` in `15h30`.
     pub clock: Phrases,
+    /// Put behind the number of a time, with or without a space: `15 te`, `15te`.
+    pub endings: Phrases,
     /// Written together with a day or a time in front of them, such as the `に` of `明日に`.
     pub particles: Phrases,
     /// Words are not kept apart.
@@ -85,6 +126,15 @@ pub struct Words {
     pub minutes: Phrases,
     pub seconds: Phrases,
     pub timer: Phrases,
+    /// Make an hour of a number beside a day or at the end: "tomorrow at 5".
+    pub plain: Phrases,
+    pub midday: Phrases,
+    /// Half an hour more, behind the hour: "a las 9 y media".
+    pub half: Phrases,
+    /// Say behind a mere hour that there is more to it, which is not understood: "a las 9 y diez".
+    pub more: Phrases,
+    /// Those of the words for today that mean its evening.
+    pub tonight: Phrases,
 }
 impl Words {
     fn set(&mut self, name: &str, value: &'static str) {
@@ -95,17 +145,28 @@ impl Words {
             "after_tomorrow" => &mut self.after_tomorrow,
             "days" => return self.days = value.split('|').map(list).collect(),
             "short" => &mut self.short,
+            "months" => return self.months = value.split('|').map(|m| list(m).into_iter().map(|m| Month::new(m, true)).collect()).collect(),
+            "ordinals" => &mut self.ordinals,
+            "of" => &mut self.of,
+            "date_joiners" => &mut self.date_joiners,
+            "year" => &mut self.year,
             "joiners" => &mut self.joiners,
             "at" => &mut self.at,
             "am" => &mut self.am,
             "pm" => &mut self.pm,
             "clock" => &mut self.clock,
+            "endings" => &mut self.endings,
             "particles" => &mut self.particles,
             "spaces" => return self.no_spaces = value == "no",
             "hours" => &mut self.hours,
             "minutes" => &mut self.minutes,
             "seconds" => &mut self.seconds,
             "timer" => &mut self.timer,
+            "plain" => &mut self.plain,
+            "midday" => &mut self.midday,
+            "half" => &mut self.half,
+            "more" => &mut self.more,
+            "tonight" => &mut self.tonight,
             _ => return,
         };
         *to = list(value);
@@ -121,6 +182,8 @@ struct Head {
     decimal_comma: bool,
     /// `{}%`, unless the sign stands elsewhere.
     percent: &'static str,
+    /// A time before noon and one after it, on a clock with 12 hours.
+    half_days: Vec<&'static str>,
     /// How a date is written, with `{weekday}`, `{day}` and `{month}`.
     long_date: &'static str,
     /// The same with `{month}` and `{year}`.
@@ -142,10 +205,15 @@ fn list(v: &'static str) -> Vec<&'static str> {
     v.split('|').map(str::trim).collect()
 }
 
-/// The `key = value` lines that begin with `@`, or the others.
-fn lines(source: &'static str, head: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
-    let lines = source.lines().skip_while(move |l| !head && l.starts_with('@')).take_while(move |l| !head || l.starts_with('@'));
-    lines.filter_map(|l| l.trim_start_matches('@').split_once(" = ")).map(|(k, v)| (k, v.trim()))
+/// The English texts, one on each line. The languages have theirs in the same order.
+fn keys() -> &'static str {
+    static KEYS: OnceLock<&str> = OnceLock::new();
+    KEYS.get_or_init(|| unpack(include_bytes!(concat!(env!("OUT_DIR"), "/keys"))))
+}
+/// What `build.rs` has packed. It stays for as long as the program runs.
+fn unpack(packed: &[u8]) -> &'static str {
+    let text = miniz_oxide::inflate::decompress_to_vec(packed).ok().and_then(|b| String::from_utf8(b).ok());
+    text.unwrap_or_default().leak()
 }
 
 impl Head {
@@ -156,6 +224,7 @@ impl Head {
             rule: Rule::OneOther,
             decimal_comma: false,
             percent: "{}%",
+            half_days: vec!["{} AM", "{} PM"],
             long_date: "{weekday}, {month} {day}",
             month_year: "{month} {year}",
             months: vec![],
@@ -165,7 +234,7 @@ impl Head {
             units: vec![],
             words: Words::default(),
         };
-        for (key, value) in lines(source, true) {
+        for (key, value) in source.lines().filter_map(|l| l.trim_start_matches('@').split_once(" = ")).map(|(k, v)| (k, v.trim())) {
             match key {
                 "name" => c.name = value,
                 "tags" => c.tags = list(value),
@@ -181,6 +250,7 @@ impl Head {
                 }
                 "decimal" => c.decimal_comma = value == ",",
                 "percent" => c.percent = value,
+                "half_days" => c.half_days = list(value),
                 "long_date" => c.long_date = value,
                 "month_year" => c.month_year = value,
                 "months" => c.months = list(value),
@@ -195,12 +265,26 @@ impl Head {
                 }
             }
         }
+        c.words.months.resize(12, vec![]);
+        for (i, name) in c.months.iter().enumerate().chain(c.months_nominative.iter().enumerate()) {
+            let month = Month::new(name, false);
+            if let Some(all) = c.words.months.get_mut(i).filter(|m| !m.iter().any(|m| m.name == month.name)) {
+                all.push(month);
+            }
+        }
+        for (all, alone) in c.words.months.iter_mut().zip(&c.months_nominative) {
+            let alone = alone.to_lowercase();
+            all.iter_mut().filter(|m| !m.short).for_each(|m| m.inflected = m.name != alone);
+        }
+        c.words.month_first = c.long_date.find("{month}") < c.long_date.find("{day}");
         c
     }
 }
 impl Texts {
-    fn parse(source: &'static str) -> Texts {
-        let (forms, one): (Vec<_>, Vec<_>) = lines(source, false).partition(|(k, _)| k.contains('|'));
+    fn parse(packed: &[u8]) -> Texts {
+        // English has none, and then there is nothing to unpack.
+        let (keys, texts) = if packed.is_empty() { ("", "") } else { (keys(), unpack(packed)) };
+        let (forms, one): (Vec<_>, Vec<_>) = keys.split('\n').zip(texts.split('\n')).filter(|(_, t)| !t.is_empty()).partition(|(k, _)| k.contains('|'));
         Texts { one: one.into_iter().collect(), forms: forms.into_iter().map(|(k, v)| (k, list(v))).collect() }
     }
 }
@@ -208,23 +292,30 @@ impl Texts {
 pub struct Locale {
     /// What the settings file and `--render` call it, such as `pl`.
     pub code: &'static str,
-    source: &'static str,
+    /// The `@` lines of its file.
+    about: &'static str,
+    /// The others, as `build.rs` packed them.
+    packed: &'static [u8],
     /// Read when they are needed: of most languages that is only the head, to find the one Windows is in.
     head: OnceLock<Head>,
     texts: OnceLock<Texts>,
 }
 impl Locale {
-    const fn new(code: &'static str, source: &'static str) -> Locale {
-        Locale { code, source, head: OnceLock::new(), texts: OnceLock::new() }
+    const fn new(code: &'static str, about: &'static str, packed: &'static [u8]) -> Locale {
+        Locale { code, about, packed, head: OnceLock::new(), texts: OnceLock::new() }
     }
     fn head(&self) -> &Head {
-        self.head.get_or_init(|| Head::parse(self.source))
+        self.head.get_or_init(|| Head::parse(self.about))
     }
     fn texts(&self) -> &Texts {
-        self.texts.get_or_init(|| Texts::parse(self.source))
+        self.texts.get_or_init(|| Texts::parse(self.packed))
     }
     pub fn words(&self) -> &Words {
         &self.head().words
+    }
+    #[cfg(test)]
+    pub fn text(&self, en: &'static str) -> &'static str {
+        self.texts().one.get(en).copied().unwrap_or(en)
     }
     /// In its own language, as the list of languages shows it.
     pub fn name(&self) -> &'static str {
@@ -234,7 +325,11 @@ impl Locale {
 
 macro_rules! languages {
     ($($code:literal)*) => {
-        static LOCALES: [Locale; [$($code),*].len()] = [$(Locale::new($code, include_str!(concat!("lang/", $code, ".txt")))),*];
+        static LOCALES: [Locale; [$($code),*].len()] = [$(Locale::new(
+            $code,
+            include_str!(concat!(env!("OUT_DIR"), "/", $code, ".head")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/", $code, ".texts")),
+        )),*];
     };
 }
 // English first, then by name. A new language is added here and gets its file in `lang/`.
@@ -294,6 +389,10 @@ pub fn decimal_comma() -> bool {
 pub fn tr(en: &'static str) -> &'static str {
     current().texts().one.get(en).copied().unwrap_or(en)
 }
+/// The English text behind one that `tr` gave out, or nothing if it is English already.
+pub fn english(shown: &str) -> Option<&'static str> {
+    current().texts().one.iter().find(|(_, t)| **t == shown).map(|(en, _)| *en)
+}
 /// Whether every language other than English has this text.
 pub fn known(en: &str) -> bool {
     LOCALES.iter().skip(1).all(|l| l.texts().one.contains_key(en))
@@ -317,6 +416,11 @@ pub fn plural(n: u64, one: &str, many: &str) -> String {
 /// `50%`, or `%50` in Turkish.
 pub fn percent(n: impl std::fmt::Display) -> String {
     current().head().percent.replace("{}", &n.to_string())
+}
+
+/// `{} PM`, or `下午{}` in Chinese.
+pub(crate) fn half_day(after_noon: bool) -> &'static str {
+    current().head().half_days[after_noon as usize]
 }
 
 /// A name from the list of the language, or from English where it has none.
@@ -455,6 +559,13 @@ mod tests {
             set_language(code);
             assert_eq!([long_date(d), month_year(d), plural(5, "window", "windows")], [day, month, windows].map(String::from), "{code}");
         }
+        let noon = |code: &str| {
+            set_language(code);
+            [0, 13 * 60 + 5].map(|m| crate::date::clock(m, false))
+        };
+        assert_eq!(noon("en"), ["12:00 AM", "1:05 PM"]);
+        assert_eq!(noon("zh-tw"), ["上午12:00", "下午1:05"]);
+        assert_eq!(noon("es"), ["12:00 a. m.", "1:05 p. m."]);
         set_language("tr");
         assert_eq!((percent(50), exact(90)), ("%50".into(), "1dk 30sn".into()));
         set_language("fr");
@@ -477,24 +588,29 @@ mod tests {
                 assert!(v.iter().all(|x| !x.is_empty()), "{}: {what} has an empty one", l.code);
             }
             assert_eq!(c.percent.matches("{}").count(), 1, "{}: percent", l.code);
+            assert!(c.half_days.len() == 2 && c.half_days.iter().all(|t| t.matches("{}").count() == 1), "{}: half_days", l.code);
             assert!(["{weekday}", "{day}", "{month}"].iter().all(|p| c.long_date.contains(p)), "{}: long_date", l.code);
             assert!(["{month}", "{year}"].iter().all(|p| c.month_year.contains(p)), "{}: month_year", l.code);
             let w = &c.words;
             assert!(w.days.len() == 7 && w.days.iter().chain([&w.today, &w.tomorrow, &w.hours, &w.minutes, &w.seconds, &w.timer]).all(|p| !p.is_empty()), "{}: @add_", l.code);
             assert!(w.short.iter().all(|s| w.days.iter().any(|d| d.contains(s))) && w.at.iter().all(|a| w.joiners.contains(a)), "{}: @add_short or @add_at", l.code);
+            assert!(w.months.len() == 12 && w.months.iter().all(|m| m.iter().any(|m| !m.short)), "{}: @add_months", l.code);
         }
         let first = find("pl").unwrap().texts();
         for l in LOCALES.iter().skip(1) {
             let c = l.texts();
             let mut lines = HashSet::new();
-            for line in l.source.lines().filter(|l| !l.starts_with('@')) {
+            let file = std::fs::read_to_string(format!("{}/src/lang/{}.txt", env!("CARGO_MANIFEST_DIR"), l.code)).unwrap();
+            for line in file.lines().filter(|l| !l.starts_with('@')) {
                 let (key, value) = line.split_once(" = ").expect("invalid translation entry");
                 assert!(lines.insert(key), "{}: duplicate key: {key}", l.code);
                 assert!(!value.trim().is_empty(), "{}: empty translation: {key}", l.code);
                 if key.contains('|') {
+                    assert_eq!(c.forms[key].join("|"), value.split('|').map(str::trim).collect::<Vec<_>>().join("|"), "{}: packed wrongly: {key}", l.code);
                     assert_eq!(c.forms[key].len(), l.head().rule.forms(), "{}: forms of {key}", l.code);
                     assert!(c.forms[key].iter().all(|f| !f.is_empty()), "{}: empty form of {key}", l.code);
                 } else {
+                    assert_eq!(c.one[key], value.trim(), "{}: packed wrongly: {key}", l.code);
                     assert_eq!(key.matches("{}").count(), value.matches("{}").count(), "{}: placeholders: {key}", l.code);
                 }
             }
