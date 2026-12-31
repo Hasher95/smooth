@@ -1,14 +1,15 @@
 //! Everything the interface can show, and everything it can ask for.
 use crate::ui::Badge;
 use smooth_compose::Bitmap;
-use smooth_core::agents::{Agent, Phase};
+use smooth_core::agents::{Agent, Maker, Phase};
+use smooth_core::calendars::{self, Day};
 use smooth_core::color::{Color, Contrast, Palette};
-use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
+use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
 use smooth_core::habits::Habits;
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{self, tr};
 use smooth_core::ics::Event;
 use smooth_core::jumps::Group;
 use smooth_core::lyrics::{self, Line};
@@ -20,7 +21,7 @@ use smooth_core::tasks::{Aside, Task};
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -89,6 +90,9 @@ pub enum Menu {
     Power,
     /// The languages to choose from.
     Language,
+    /// The calendars to choose from, for the months and as the second one.
+    Calendar,
+    SecondCalendar,
     /// The typefaces to choose from.
     Fonts,
     /// The screens to change the settings for.
@@ -105,10 +109,16 @@ pub enum Menu {
     Drive,
     /// The network adapters to measure.
     Adapter,
+    /// The graphics cards.
+    Card,
     RecycleBin,
     /// The question before a page of the settings starts over, or with About all of them.
     Reset(Page),
+    /// How much of the limits is on the bar.
+    Limits,
     Stash(u64),
+    /// Whoever sent a notification, or only flashed.
+    Sender(String, bool),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
     /// The virtual desktops.
@@ -268,6 +278,8 @@ pub enum Act {
     Admin(String),
     /// Something the app itself offers in its menu: a program and what it is given.
     Jump(String, String),
+    /// A file, to be opened by the app whose menu it was in.
+    Document(String, String),
     NewWindow(String),
     Pin(String),
     Unpin(String),
@@ -300,6 +312,10 @@ pub enum Act {
     CloseDesktop,
     TaskView,
     EmptyRecycleBin,
+    /// Say nothing more about that app, or only not when it flashes; or do it again.
+    Hush(String, bool),
+    /// Let go of the drive with that number, so that it can be pulled out.
+    Eject(u32),
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
@@ -398,6 +414,8 @@ pub enum Act {
     Unlist(String),
     Copy(String),
     Town(Town),
+    /// The weather is to be that of where the computer is.
+    Here,
     Set(Change),
     Autostart(bool),
     /// Copy this program to the user's programs and go on from there.
@@ -490,6 +508,8 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
+    /// The same, but it only flashed.
+    Flash,
     /// A thread of T3 Code.
     Thread(String),
     /// A file that was downloaded.
@@ -547,7 +567,8 @@ pub struct Shot {
     pub away: bool,
 }
 
-/// The pill of one screen is pointed at while it shows music, and has keys for it.
+/// The pill of one screen is pointed at while it shows music, and has keys for it. On an upright bar it lies down for the
+/// pointer whatever it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Keys {
     pub monitor: isize,
@@ -633,6 +654,10 @@ pub enum PromptModels {
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
+    /// The language is read from right to left, and so everything is laid out.
+    pub rtl: bool,
+    /// The day a week begins with in the region of Windows: 0 = Monday … 6 = Sunday.
+    pub week: usize,
     /// While a contrast theme is on in Windows, its colours are the ones to use.
     pub contrast: Option<Contrast>,
     pub pal: Palette,
@@ -659,6 +684,8 @@ pub struct State {
     pub profiles: HashMap<String, Profile>,
     pub active: isize,
     pub attention: HashSet<isize>,
+    /// Apps whose icon in the notification area blinks, with that icon.
+    pub blinking: HashMap<String, os::tray::Icon>,
     /// Apps that were closed, the last one first.
     pub closed: Vec<String>,
     /// The windows in the order they came.
@@ -672,6 +699,8 @@ pub struct State {
     pub tasks: Vec<Task>,
     /// What the app whose menu is open offers in it.
     pub jumps: Vec<Group>,
+    /// It runs without a window, but with an icon in the notification area.
+    pub in_tray: bool,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
     /// The same pins as Windows keeps them.
@@ -700,6 +729,9 @@ pub struct State {
     pub night: Option<bool>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
+    /// The drives that can be pulled out, and the numbers of those that somebody wants to.
+    pub drives: Vec<os::drives::Drive>,
+    pub ejecting: Vec<u32>,
     /// What the keyboard types; without any layouts while nobody wants to know.
     pub keyboard: os::keyboard::Now,
     pub keyboard_until: Option<Instant>,
@@ -707,7 +739,7 @@ pub struct State {
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
     /// The load of the graphics card that is shown.
-    pub gpu: VecDeque<f32>,
+    pub gpu: smooth_core::gpu::Past,
     pub traffic: VecDeque<(f32, f32)>,
     /// Those to choose from, as they were when somebody last wanted to.
     pub adapters: Vec<os::stats::Adapter>,
@@ -727,6 +759,10 @@ pub struct State {
     pub louder: Option<(String, f32)>,
     /// A new song, or one that was stopped or went on, is shown until then.
     pub song_until: Option<Instant>,
+    /// Until then the pill of an upright bar lies down for what has begun, see `pill_news`.
+    pub told_until: Option<Instant>,
+    /// The screen where a panel is open in the place an upright pill would lie down in.
+    pub no_place: Cell<Option<isize>>,
     /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
     pub lyrics: Option<Arc<[Line]>>,
     /// The brightness, 0–1, after its keys were pressed, and until when the pill shows it.
@@ -869,6 +905,8 @@ impl State {
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
             look,
+            rtl: false,
+            week: 0,
             contrast: None,
             accent,
             now,
@@ -884,6 +922,7 @@ impl State {
             profiles: Default::default(),
             active: 0,
             attention: Default::default(),
+            blinking: Default::default(),
             closed: vec![],
             opened: vec![],
             badges: Default::default(),
@@ -892,6 +931,7 @@ impl State {
             agents: None,
             tasks: vec![],
             jumps: vec![],
+            in_tray: false,
             order: vec![],
             taskbar_pins: vec![],
             shortcuts: vec![],
@@ -913,6 +953,8 @@ impl State {
             all_dark: false,
             night: None,
             plans: vec![],
+            drives: vec![],
+            ejecting: vec![],
             in_use: Default::default(),
             keyboard: Default::default(),
             keyboard_until: None,
@@ -931,6 +973,8 @@ impl State {
             volume_until: None,
             louder: None,
             song_until: None,
+            told_until: None,
+            no_place: Cell::new(None),
             lyrics: None,
             light: None,
             hint: None,
@@ -1039,6 +1083,16 @@ impl State {
             Clock::H12 => false,
         }
     }
+    /// The day weeks begin with: 0 = Monday … 6 = Sunday.
+    pub fn first_day(&self) -> usize {
+        use smooth_core::config::Week;
+        match self.cfg.general.week {
+            Week::Auto => self.week,
+            Week::Monday => 0,
+            Week::Saturday => 5,
+            Week::Sunday => 6,
+        }
+    }
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
     }
@@ -1054,13 +1108,39 @@ impl State {
             self.clock(smooth_core::date::minutes(secs))
         }
     }
+    /// A day in the calendar that months go by. `None` for the Gregorian one, about which nobody needs to be asked.
+    fn dated(&self, day: Date) -> Option<Rc<Day>> {
+        let of = self.cfg.general.calendar;
+        (of != Calendar::Gregorian).then(|| os::calendars::day(of, day))?
+    }
+    /// And in the second one, if there is one.
+    pub fn second(&self, day: Date) -> Option<Rc<Day>> {
+        let of = self.cfg.general.second_calendar;
+        (of != self.cfg.general.calendar).then(|| os::calendars::day(of, day))?
+    }
+    /// `24`, `Thursday, December 24` and `December 2026`, in the calendar in use.
+    pub fn day_number(&self, day: Date) -> String {
+        self.dated(day).map_or_else(|| day.d.to_string(), |d| d.number.clone())
+    }
+    pub fn long_date(&self, day: Date) -> String {
+        self.dated(day).map_or_else(|| i18n::long_date(day), |d| i18n::weekday_and_day(day.weekday(), &d.number, &d.month))
+    }
+    pub fn month_year(&self, day: Date) -> String {
+        self.dated(day).map_or_else(|| i18n::month_year(day), |d| i18n::month_and_year(&d.title, &d.year))
+    }
+    /// The first day of the month a day is in, and how many days that has.
+    pub fn month_of(&self, day: Date) -> (Date, i64) {
+        calendars::month(day, |d| self.dated(d)?.number.parse().ok()).unwrap_or((Date::new(day.y, day.m, 1), day.month_len() as i64))
+    }
     /// Today as the bar would show it.
     pub fn bar_date(&self, how: DateShows) -> String {
-        let (day, d) = (self.today(), smooth_core::i18n::weekday_short(self.today().weekday()));
+        let (day, d) = (self.today(), smooth_core::i18n::weekday_alone(self.today().weekday()));
+        // Windows writes a date in the calendar of the region, which may be another one.
+        let short = || self.dated(day).map_or_else(|| os::util::short_date(day), |d| d.digits.clone());
         match how {
-            DateShows::Day => format!("{d} {}", day.d),
-            DateShows::Windows => os::util::short_date(day),
-            DateShows::Full => format!("{d} {}", os::util::short_date(day)),
+            DateShows::Day => format!("{d} {}", self.day_number(day)),
+            DateShows::Windows => short(),
+            DateShows::Full => format!("{d} {}", short()),
             DateShows::Off => String::new(),
         }
     }
@@ -1091,10 +1171,17 @@ impl State {
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
-        let (id, name) = (&n.aumid, &n.app);
+        self.sender_of(&n.aumid, &n.app)
+    }
+    /// Is nothing to be said about it?
+    pub fn mutes(&self, n: &os::notify::Note) -> bool {
+        let muted = &self.cfg.alerts.muted;
+        muted.contains(&n.aumid) || !muted.is_empty() && muted.contains(&self.sender(n))
+    }
+    pub fn sender_of(&self, id: &str, name: &str) -> String {
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
+        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).to_string()
     }
     /// The list of notifications: the newest of each sender with the others behind it. With one sender there is nothing
     /// to keep apart.
@@ -1216,6 +1303,13 @@ impl State {
         let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
         bar.tray_pins.iter().flat_map(of).collect()
     }
+    /// The names of the graphics cards. Two of the same model cannot be told apart.
+    pub fn cards(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.stats.gpus.iter().map(|g| g.name.as_str()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
     /// All tray icons somebody wants to see, in their order for the panels.
     pub fn tray_icons(&self) -> Vec<usize> {
         let bar = &self.cfg.bar;
@@ -1308,7 +1402,13 @@ impl State {
             Pill::Code
         } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
             Pill::Media
-        } else if self.timer.is_some() {
+        } else {
+            self.pill_rest()
+        }
+    }
+    /// What it shows when nothing has just happened. That can last for hours.
+    pub fn pill_rest(&self) -> Pill {
+        if self.timer.is_some() {
             Pill::Timer
         } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
             Pill::Media
@@ -1316,7 +1416,7 @@ impl State {
             Pill::Next(start, title.into())
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > now) {
+        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
             Pill::Media
         } else {
             Pill::Idle
@@ -1342,20 +1442,50 @@ impl State {
     pub fn gives_way(&self) -> Option<Instant> {
         self.silent.filter(|_| self.cfg.pill.at_rest != AtRest::Greeting).map(|t| t + SILENCE)
     }
+    /// What the pill of an upright bar tells in full once, and then in short. `None`: nothing, or something that says so itself.
+    pub fn pill_news(&self) -> Option<String> {
+        match self.pill_rest() {
+            Pill::Timer => self.timer.as_ref().map(|t| format!("timer{}{}", t.focus, t.total)),
+            Pill::Agents => self.busy_agents().first().map(|a| format!("{}{}", a.id, a.phase.waits())),
+            Pill::Next(start, title) => Some(format!("{start}{title}")),
+            Pill::Media => Some("music".into()),
+            _ => None,
+        }
+    }
+    /// Whether the pill of an upright bar lies down over the windows to say all it has to say. What goes on for longer has
+    /// done so when it was new, and does it again while it is pointed at.
+    pub fn pill_lies(&self, monitor: isize) -> bool {
+        let (what, now) = (self.pill(monitor), Instant::now());
+        let news = [self.told_until, self.song_until.filter(|_| what == Pill::Media)].into_iter().flatten().any(|t| t > now);
+        let more = what != self.pill_rest() || news || self.keys.is_some_and(|k| k.monitor == monitor);
+        self.cfg.bar.edge.upright() && what != Pill::Idle && more && self.no_place.get() != Some(monitor)
+    }
     /// Whether the pill stays off the bar, as it has nothing to say.
     pub fn pill_away(&self, monitor: isize) -> bool {
         self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle
     }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
-        self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
+        self.app_by(Maker::T3)
+    }
+    /// The app agents of this kind belong to. One that is a command in a terminal has none.
+    pub fn app_by(&self, by: Maker) -> Option<&os::apps::App> {
+        by.apps().iter().find_map(|n| self.apps.iter().find(|a| a.name.starts_with(n)))
+    }
+    /// The window an agent works in, if it is known which processes run it: an app of its own, or the terminal.
+    pub fn window(&self, a: &Agent) -> Option<&os::wins::Win> {
+        a.within.iter().find_map(|p| self.wins.iter().find(|w| w.pid == *p))
+    }
+    /// The app that stands for an agent.
+    pub fn program(&self, a: &Agent) -> Option<&os::apps::App> {
+        self.app_by(a.by).or_else(|| self.app(self.owner.get(&self.window(a)?.hwnd)?))
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {
         let all = || self.agents.iter().flatten();
         let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
-        if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
-            all().filter(|a| a.phase == Phase::Working).collect()
+        if waiting.is_empty() {
+            all().filter(|a| a.phase == Phase::Working && self.cfg.alerts.of(a.by) == Agents::All).collect()
         } else {
             waiting
         }
@@ -1376,7 +1506,15 @@ impl State {
     }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
-        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+        let here = |a: &Agent| match a.within[..] {
+            [] => !t.windows.is_empty() && self.app_by(a.by).is_some_and(|p| p.id == t.id),
+            _ => self.window(a).is_some_and(|w| t.windows.contains(&w.hwnd)),
+        };
+        self.blinking.contains_key(&t.id) || t.windows.iter().any(|w| self.attention.contains(w)) || self.agents.iter().flatten().any(|a| a.phase.waits() && here(a))
+    }
+    /// Does any of those on the bar there, or one that only has an icon in the notification area?
+    pub fn alerts(&self, monitor: isize) -> bool {
+        !self.blinking.is_empty() || self.tasks_on(monitor).iter().any(|t| self.alert(t))
     }
     /// The first event starting within the hour, own ones included.
     fn next_event(&self) -> Option<(i64, &str)> {
@@ -1411,7 +1549,7 @@ impl State {
     /// The day so many leaves of the calendar further: months when a `whole` one is open, otherwise weeks.
     pub fn leaf(&self, n: i64, whole: bool) -> Date {
         if whole {
-            self.day.add_months(n as i32)
+            calendars::further(self.day, n, |d| self.dated(d)?.number.parse().ok()).unwrap_or_else(|| self.day.add_months(n as i32))
         } else {
             self.day.add(n * 7)
         }
@@ -1470,7 +1608,7 @@ pub mod tests {
     }
     #[test]
     fn a_message_is_known_again_by_its_words_and_its_sender() {
-        let st = with(["Mail", "Chat"].map(|id| os::apps::App { id: id.into(), name: id.into(), ..Default::default() }).into());
+        let mut st = with(["Mail", "Chat"].map(|id| os::apps::App { id: id.into(), name: id.into(), ..Default::default() }).into());
         let note = |id, aumid: &str, body: &str, at| os::notify::Note {
             id,
             app: String::new(),
@@ -1479,7 +1617,7 @@ pub mod tests {
             body: body.into(),
             at,
             face: None,
-            link: None,
+            click: None,
             source: None,
             asks: false,
             tray: None,
@@ -1487,6 +1625,9 @@ pub mod tests {
         let balloon = note(0, "Mail", "there", 100);
         let filed = [note(1, "Mail", "there", 101), note(2, "Some.Program", "there", 100), note(3, "Chat", "there", 100), note(4, "Mail", "you", 100), note(5, "Mail", "there", 90)];
         assert_eq!(filed.map(|n| st.same_message(&balloon, &n)), [true, true, false, false, false]);
+        // An app is quiet with all of its senders, and one that is in no list goes by its own name.
+        st.cfg.alerts.muted = vec!["Mail".into(), "Some.Program".into()];
+        assert_eq!(["Mail", "Mail.Work", "Some.Program", "Chat"].map(|a| st.mutes(&note(1, a, "", 0))), [true, true, true, false]);
     }
     #[test]
     fn a_second_screen_shows_what_is_on_it() {
@@ -1549,12 +1690,21 @@ pub mod tests {
         st.day = Date::new(2026, 1, 31);
         assert_eq!(st.leaf(-1, false), Date::new(2026, 1, 24));
         assert_eq!([st.leaf(1, true), st.leaf(-2, true)], [Date::new(2026, 2, 28), Date::new(2025, 11, 30)]);
+        assert_eq!(st.month_of(st.day), (Date::new(2026, 1, 1), 31));
+        // The months of Iran begin between ours: this is 31 Ordibehesht, and Mehr has only 30 days.
+        st.cfg.general.calendar = Calendar::Persian;
+        st.day = Date::new(2026, 5, 21);
+        assert_eq!((st.month_of(st.day), st.day_number(st.day).as_str()), ((Date::new(2026, 4, 21), 31), "31"));
+        assert_eq!([st.leaf(1, true), st.leaf(5, true), st.leaf(1, false)], [Date::new(2026, 6, 21), Date::new(2026, 10, 22), Date::new(2026, 5, 28)]);
+        // The same one twice says nothing.
+        st.cfg.general.second_calendar = Calendar::Persian;
+        assert_eq!(st.second(st.day), None);
     }
     #[test]
     fn a_stale_notification_click_cannot_open_a_different_toast() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note =
-            |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, link: None, source: None, tray: None, asks: false };
+            |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.notes.push(note(1));
         st.toast = Some(Toast { note: note(2), until: Instant::now(), to: To::Sender });
         assert_eq!(st.note(1), Some(&note(1)));
@@ -1586,7 +1736,7 @@ pub mod tests {
     #[test]
     fn news_is_in_the_pill_or_on_a_card() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, link: None, source: None, tray: None, asks: false };
+        let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
         assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
         st.cfg.alerts.card = Corner::TopRight;
@@ -1611,6 +1761,35 @@ pub mod tests {
             source: Some(0),
             sources: 1,
         }
+    }
+    #[test]
+    fn the_pill_of_an_upright_bar_lies_down_only_to_tell() {
+        use smooth_core::config::Edge;
+        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.track = Some(track("player", true));
+        let soon = Some(Instant::now() + Duration::from_secs(60));
+        st.volume_until = soon;
+        assert!(!st.pill_lies(1), "it always does on the others");
+        for edge in [Edge::Left, Edge::Right] {
+            (st.cfg.bar.edge, st.volume_until) = (edge, soon);
+            assert!(st.pill_lies(1) && st.pill_lies(2));
+            // A panel is open there, on one of the screens.
+            st.no_place.set(Some(1));
+            assert!(!st.pill_lies(1) && st.pill_lies(2));
+            (st.volume_until, st.no_place) = (None, Cell::new(None));
+            assert!(!st.pill_lies(1), "music can go on for hours");
+            st.told_until = soon;
+            assert!(st.pill_lies(1));
+            (st.told_until, st.keys) = (None, Some(Keys { monitor: 2, width: 200.0, hold: false }));
+            assert!(!st.pill_lies(1) && st.pill_lies(2), "where it is pointed at");
+            st.keys = None;
+        }
+        let playing = st.pill_news();
+        assert!(playing.is_some());
+        st.track = None;
+        assert_eq!((st.pill_news(), st.pill_lies(1)), (None, false));
+        assert_ne!(playing, st.pill_news());
     }
     #[test]
     fn the_pill_keeps_the_song_until_the_next_one() {

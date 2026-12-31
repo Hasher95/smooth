@@ -4,7 +4,7 @@ use crate::ui::*;
 use smooth_compose::painter::Shared;
 use smooth_compose::{Align, TextStyle};
 use smooth_core::color::Color;
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{pair, tr};
 use smooth_core::{rect, Rect};
 
 const W: f32 = 360.0;
@@ -18,13 +18,17 @@ const MOST: f32 = 68.0;
 /// What it says, and where a click on it leads.
 pub fn whole(t: &Toast) -> (String, Act) {
     let act = match &t.to {
-        To::Sender | To::Timer(_) | To::Event(_) => Act::NoteOpen(t.note.id),
+        To::Sender | To::Flash | To::Timer(_) | To::Event(_) => Act::NoteOpen(t.note.id),
         To::Thread(id) => Act::Agent(id.clone()),
         To::File(p) if smooth_core::downloads::starts_something(p) => Act::Reveal(p.clone()),
         To::File(p) => Act::Url(p.clone()),
         To::Update => Act::Open(What::Update),
     };
-    (format!("{}: {}. {}", t.note.whole_sender(), t.note.title, t.note.body), act)
+    (pair(t.note.whole_sender(), format!("{}. {}", t.note.title, t.note.body)), act)
+}
+/// A right click on it leads to a menu about whoever sent it, if that is not us.
+pub fn about(st: &State, n: &smooth_platform::notify::Note, flash: bool) -> Option<Act> {
+    (!n.aumid.is_empty()).then(|| Act::Open(What::Menu(Menu::Sender(st.sender(n), flash))))
 }
 /// What else can be done about it: the words on the button, what they mean, and how wide it is.
 pub fn extra(sh: &Shared, t: &Toast) -> Option<(String, &'static str, Act, f32)> {
@@ -60,7 +64,9 @@ pub fn draw(ui: &mut Ui) {
     let Some(t) = &st.toast else { return };
     let n = &t.note;
     let (label, act) = whole(t);
-    ui.spot(a, &label, super::radius(st, &What::Note, a.h), act).take = super::bar::offered(st);
+    let s = ui.spot(a, &label, super::radius(st, &What::Note, (a.w, a.h)), act);
+    s.take = super::bar::offered(st);
+    s.alt = about(st, n, t.to == To::Flash).unwrap_or(Act::None);
     face(ui, t, rect(16.0, 16.0, 36.0, 36.0));
     ui.text(&n.app, rect(X, 13.0, WORDS - 58.0, 17.0), 11.5, 400, c.faint);
     ui.headline(if n.title.is_empty() { &n.app } else { &n.title }, n.source.as_deref(), rect(X, 31.0, WORDS, 20.0), 13.5);

@@ -69,12 +69,16 @@ pub fn link(root: &Path, thread: &str) -> Option<String> {
 }
 
 /// The files in which T3 Code keeps the state of its providers, one for each. `None` when it has not been used on this
-/// computer. Takes a moment when it works in WSL, and WSL is only asked when somebody wants to see it.
+/// computer. Takes a moment when it works in WSL. While nobody wants to see them, nothing is read.
 pub fn limits(wanted: bool) -> Option<Vec<String>> {
     let root = root()?;
-    let wsl = text(root.join(r"userdata\desktop-settings.json")).and_then(|t| smooth_core::agents::wsl(&t));
+    let settings = root.join(r"userdata\desktop-settings.json");
+    if !wanted {
+        return (settings.exists() || root.join("caches").exists()).then(Vec::new);
+    }
+    let wsl = text(settings).and_then(|t| smooth_core::agents::wsl(&t));
     let here = if wsl.as_ref().is_some_and(|w| w.only) { None } else { files(&root.join("caches")) };
-    let there = wsl.map(|w| if wanted { in_wsl(w.distro) } else { vec![] });
+    let there = wsl.map(|w| in_wsl(w.distro));
     (here.is_some() || there.is_some()).then(|| here.into_iter().chain(there).flatten().collect())
 }
 fn files(dir: &Path) -> Option<Vec<String>> {

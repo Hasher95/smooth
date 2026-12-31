@@ -79,9 +79,18 @@ jobs:
         with:
           subject-path: out/smooth*.exe
       # Running copies look for the file with the name for their processor, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth*.exe out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
+      # When a build that failed is run again, the version is out already and only gets the missing file.
+      - id: release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/smooth*.exe out/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" out/smooth*.exe out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
+            echo new=true >> "$GITHUB_OUTPUT"
+          fi
       # The version is out by now, so a Discord that does not answer must not make this look like a failure.
       - name: Tell the Discord server
+        if: steps.release.outputs.new == 'true'
         continue-on-error: true
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}

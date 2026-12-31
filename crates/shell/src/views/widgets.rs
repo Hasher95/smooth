@@ -2,10 +2,10 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::{Count, Island, Seat, Units};
+use smooth_core::config::{Count, Island, Showing, Units};
 use smooth_core::date::{Date, DAY};
 use smooth_core::feeds::air_level;
-use smooth_core::i18n::{capital, plural, span, tr, weekday, weekday_short};
+use smooth_core::i18n::{capital, pair, plural, span, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Brand, Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
@@ -18,15 +18,24 @@ const TRANSPORT: f32 = 44.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
 
+/// How many windows of an app stand next to each other: not so many that they cover the icon at an upright bar.
+fn abreast(st: &State, ctx: Ctx) -> usize {
+    if st.cfg.bar.edge.upright() {
+        (((ctx.w - crate::layout::strip(st) - 36.0) / 236.0) as usize).clamp(1, 4)
+    } else {
+        4
+    }
+}
+
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, WEATHER + forecast(st, max) as f32 * FORECAST),
         What::Windows(id) => {
             let n = st.windows_on(id, ctx.monitor).len().max(1);
-            let cols = n.min(4) as f32;
+            let most = abreast(st, ctx);
             let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
-            (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
+            (n.min(most) as f32 * 236.0 + 20.0, (n.div_ceil(most) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
@@ -99,7 +108,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let Some((g, others)) = st.stats.gpus.split_first() else {
                 return ui.empty(a, g::INFO, tr("No graphics card found"), "");
             };
-            lately(ui, &mut a, g.load, &st.gpu);
+            lately(ui, &mut a, g.load, st.gpu.of(g.id));
             let r = a.cut_top(CARD);
             card(ui, rect(r.x, r.y - 4.0, r.w, r.h - 4.0), g);
             for g in others {
@@ -203,7 +212,7 @@ fn card(ui: &mut Ui, r: Rect, g: &Gpu) {
     let mut q = r.inset(14.0, 10.0);
     let mut t = q.cut_top(20.0);
     if let Some(v) = g.celsius {
-        ui.right(&celsius(v), t.cut_right(52.0), 13.0, 600, c.text);
+        ui.right(&temperature(ui.st, v), t.cut_right(60.0), 13.0, 600, c.text);
     }
     ui.text(&g.name, t, 13.0, 600, c.text);
     t = q.cut_top(20.0);
@@ -376,26 +385,49 @@ pub fn window_name(w: &Window) -> String {
 }
 /// The accounts of the panel.
 fn plans(st: &State) -> impl Iterator<Item = &Plan> {
-    st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(|x| x.1 != Seat::Hidden).map(|x| x.0)
+    st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(|x| x.1 != Showing::Hidden).map(|x| x.0)
 }
 const GAP: f32 = 10.0;
 const HEAD: f32 = 30.0;
 const LIMIT: f32 = 44.0;
 const LINE: f32 = 20.0;
+/// Two limits side by side.
+const PAIR: f32 = 32.0;
 /// The worst that is about to happen to an account.
 fn trouble(p: &Plan, now: i64) -> Option<String> {
     let soon = p.windows.iter().filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
-    soon.min_by_key(|s| s.0).map(|(s, w)| format!("{}: {}", window_name(w), tr("at this pace runs out in {}").replace("{}", &span(s))))
+    soon.min_by_key(|s| s.0).map(|(s, w)| pair(window_name(w), tr("at this pace runs out in {}").replace("{}", &span(s))))
 }
 fn plan_height(p: &Plan, now: i64) -> f32 {
-    let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8;
+    let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8 + p.balance.is_some() as u8;
     26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE
+}
+/// The accounts of the panel by service.
+fn groups(st: &State) -> Vec<Vec<&Plan>> {
+    let mut all: Vec<Vec<&Plan>> = vec![];
+    for p in plans(st) {
+        match all.iter_mut().find(|g| g[0].maker == p.maker) {
+            Some(g) => g.push(p),
+            None => all.push(vec![p]),
+        }
+    }
+    all
+}
+/// An account that is alone and called like its service needs no line for its name.
+fn named(group: &[&Plan]) -> bool {
+    group.len() > 1 || group[0].name != group[0].maker
+}
+const NEXT: f32 = 8.0;
+fn group_height(group: &[&Plan]) -> f32 {
+    let line = if named(group) { LINE } else { 0.0 };
+    26.0 + HEAD + group.iter().map(|p| line + p.windows.len().div_ceil(2) as f32 * PAIR + NEXT).sum::<f32>() - NEXT
 }
 fn plans_height(st: &State) -> f32 {
     // The scroll extent and the space reserved by size() must agree. A gap
     // belongs between cards, never after the last one.
     let now = utc(st);
-    plans(st).enumerate().map(|(i, p)| plan_height(p, now) + if i == 0 { 0.0 } else { GAP }).sum()
+    let all: Vec<f32> = if st.cfg.ai.grouped { groups(st).iter().map(|g| group_height(g)).collect() } else { plans(st).map(|p| plan_height(p, now)).collect() };
+    all.iter().sum::<f32>() + GAP * all.len().saturating_sub(1) as f32
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {
@@ -415,25 +447,105 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     }
     ui.out.body = Some((a, plans_height(st)));
 }
-fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
-    let (st, c, now) = (ui.st, ui.c, utc(ui.st));
+/// The card of a service, with its icon. What is left of its first line, and what is below.
+fn service(ui: &mut Ui, r: Rect, maker: &str, brand: Option<Brand>) -> (Rect, Rect) {
+    let st = ui.st;
     ui.card(r);
     let mut q = r.inset(15.0, 13.0);
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
-    // Brand logo first for Gemini / Anthropic plans; otherwise the app icon or initial.
-    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(&p.maker)));
+    // Brand logo first for Gemini / Anthropic plans (outside contrast themes); otherwise app icon, mark, or initial.
+    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(maker)));
     let icon = h.cut_left(22.0);
-    let brand = p.brand();
+    let brand = brand.filter(|_| ui.c.edge.is_none());
     match (brand, app) {
         (Some(Brand::Gemini), _) => ui.p.gemini_logo(icon),
         (Some(Brand::Anthropic), _) => ui.p.anthropic_logo(icon),
         (None, Some(a)) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        (None, None) => letter(ui.p, &c, &p.maker, icon),
+        (None, None) if super::marks::known(maker).is_some() => super::marks::draw(ui.p, maker, icon.center(18.0, 18.0), ui.c.text),
+        (None, None) => letter(ui.p, &ui.c, maker, icon),
     }
     h.cut_left(9.0);
-    if now - p.seen > 1800 {
-        let old = tr("Last seen {} ago").replace("{}", &span(now - p.seen));
+    (h, q)
+}
+fn old(p: &Plan, now: i64) -> Option<String> {
+    (now - p.seen > 1800).then(|| tr("Last seen {} ago").replace("{}", &span(now - p.seen)))
+}
+/// How full a limit is, and where an even pace would be by now.
+fn limit_bar(ui: &Ui, bar: Rect, w: &Window, brand: Option<Brand>) {
+    let (c, v, ai) = (&ui.c, w.used / 100.0, &ui.st.cfg.ai);
+    let (shown, round) = (ai.shown(v), bar.h / 2.0);
+    let (fg, track) = match brand {
+        Some(b) if c.edge.is_none() => {
+            let col = ai_brand_color(b, c.dark);
+            (col, col.alpha(if c.dark { 0.24 } else { 0.20 }))
+        }
+        _ => (load_color(c, v), load_track(c, v)),
+    };
+    ui.p.fill(bar, round, track);
+    if shown > 0.0 {
+        ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(bar.h), bar.h), round, fg);
+    }
+    if let Some(g) = w.gone(utc(ui.st)) {
+        let x = bar.x + bar.w * ai.shown(g);
+        ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, bar.h + 4.0), 1.0, c.text.alpha(0.55));
+    }
+}
+fn group(ui: &mut Ui, r: Rect, group: &[&Plan]) {
+    let (st, c, now) = (ui.st, ui.c, utc(ui.st));
+    let g_brand = group[0].brand().filter(|b| group.iter().all(|p| p.brand() == Some(*b)));
+    let (mut head, mut q) = service(ui, r, &group[0].maker, g_brand);
+    let named = named(group);
+    if !named {
+        rest(ui, &mut head, group[0], 14.0);
+    }
+    ui.text(&group[0].maker, head, 14.0, 600, c.text);
+    for p in group {
+        if named {
+            let mut l = q.cut_top(LINE);
+            rest(ui, &mut l, p, 13.0);
+            ui.text(&p.name, l, 13.0, 600, c.text);
+        }
+        for pair in p.windows.chunks(2) {
+            for (w, r) in pair.iter().zip(q.cut_top(PAIR).columns(2, 14.0)) {
+                let w = w.current(now);
+                let v = w.used / 100.0;
+                let mut t = rect(r.x, r.y, r.w, 20.0);
+                // There is no room to say when it will be over, only that it will be too early.
+                let col = if v > 0.8 { load_color(&c, v) } else { w.runs_out(now).map_or(c.text, |_| c.warn) };
+                ui.right(&percent(st.cfg.ai.shown(v)), t.cut_right(40.0), 12.5, 600, col);
+                let name = window_name(&w);
+                let long = ui.p.measure(&name, 12.5, 400) + 6.0;
+                ui.text(&name, t.cut_left(long), 12.5, 400, c.dim);
+                // Of a limit on spending the sum says more than the time.
+                let more = w.money(st.cfg.ai.shown(v)).map(|m| m.text()).or_else(|| (w.resets_at > now).then(|| span(w.resets_at - now)));
+                ui.text(&more.unwrap_or_default(), t, 12.0, 400, c.faint);
+                limit_bar(ui, rect(r.x, r.y + 22.0, r.w, 5.0), &w, p.brand());
+            }
+        }
+        q.cut_top(NEXT);
+    }
+}
+/// What there is to say about an account besides its limits, at the end of its line, as far as its name leaves room.
+fn rest(ui: &Ui, line: &mut Rect, p: &Plan, size: f32) {
+    let name = ui.p.measure(&p.name, size, 600) + 8.0;
+    let c = &ui.c;
+    let balance = p.balance.as_ref().map(|b| (b.text(), if b.amount > 0.0 { c.text } else { c.bad }));
+    let spare = (p.spare > 0).then(|| (plural(p.spare as u64, "reset left to use", "resets left to use"), c.dim));
+    for (t, col) in [balance, spare, old(p, utc(ui.st)).map(|t| (t, c.faint))].into_iter().flatten() {
+        let w = ui.p.measure(&t, 12.0, 400) + 4.0;
+        if line.w < name + w {
+            break;
+        }
+        ui.right(&t, line.cut_right(w), 12.0, 400, col);
+        line.cut_right(8.0);
+    }
+}
+fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
+    let (st, c, now) = (ui.st, ui.c, utc(ui.st));
+    let brand = p.brand();
+    let (mut h, mut q) = service(ui, r, &p.maker, brand);
+    if let Some(old) = old(p, now) {
         let w = ui.p.measure(&old, 11.5, 400) + 4.0;
         ui.right(&old, h.cut_right(w), 11.5, 400, c.faint);
     }
@@ -457,24 +569,20 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         };
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;
         ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
-        ui.text(&window_name(&w), t, 13.0, 400, c.dim);
-        let bar = rect(l.x, l.y + 5.0, l.w, 7.0);
-        let (bar_fg, bar_track) = match brand {
-            Some(b) if c.edge.is_none() => {
-                let col = ai_brand_color(b, c.dark);
-                (col, col.alpha(if c.dark { 0.24 } else { 0.20 }))
-            }
-            _ => (load_color(&c, v), load_track(&c, v)),
-        };
-        ui.p.fill(bar, 3.5, bar_track);
-        if shown > 0.0 {
-            ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(7.0), 7.0), 3.5, bar_fg);
+        let name = window_name(&w);
+        let long = ui.p.measure(&name, 13.0, 400) + 8.0;
+        ui.text(&name, t.cut_left(long), 13.0, 400, c.dim);
+        if let Some(m) = w.money(shown) {
+            ui.text(&words(&st.cfg.ai).replace("{}", &m.text()), t, 12.0, 400, c.faint);
         }
-        // Where an even pace would be by now.
-        if let Some(g) = w.gone(now) {
-            let x = bar.x + bar.w * st.cfg.ai.shown(g);
-            ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
-        }
+        limit_bar(ui, rect(l.x, l.y + 5.0, l.w, 7.0), &w, brand);
+    }
+    if let Some(b) = &p.balance {
+        let mut l = q.cut_top(LINE);
+        let b = (b.text(), if b.amount > 0.0 { c.text } else { c.bad });
+        let w = ui.p.measure(&b.0, 13.0, 600) + 4.0;
+        ui.right(&b.0, l.cut_right(w), 13.0, 600, b.1);
+        ui.text(tr("Balance"), l, 13.0, 400, c.dim);
     }
     if let Some(t) = trouble(p, now) {
         ui.text(&t, q.cut_top(LINE), 12.0, 400, c.warn);
@@ -510,7 +618,7 @@ fn github(ui: &mut Ui, mut a: Rect) {
     }
     a.cut_top(12.0);
     let weeks = 24;
-    let first = today.week_start(st.cfg.general.week_starts_monday).add(-(weeks - 1) * 7);
+    let first = today.week_start(st.first_day()).add(-(weeks - 1) * 7);
     let cell = (a.w + 3.0) / weeks as f32;
     for d in &st.github {
         let n = d.0.days() - first.days();
@@ -543,7 +651,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     let name = match st.screen_day {
         0 => tr("Today").to_string(),
         -1 => tr("Yesterday").to_string(),
-        _ => smooth_core::i18n::long_date(day),
+        _ => st.long_date(day),
     };
     ui.text(tr("Screen time"), h, 15.0, 600, c.text);
     let mut t = a.cut_top(60.0);
@@ -551,7 +659,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     ui.text(&name, rect(t.x, t.y + 35.0, t.w, 18.0), 12.5, 400, c.dim);
     t = a.cut_top(118.0);
     a.cut_top(8.0);
-    let first = day.week_start(st.cfg.general.week_starts_monday);
+    let first = day.week_start(st.first_day());
     let week: Vec<_> = (0..7).map(|i| first.add(i)).collect();
     let max = week.iter().map(|d| st.screen.total(*d)).max().unwrap_or(0).max(3600) as f32;
     for (d, r) in week.into_iter().zip(t.columns(7, 8.0)) {
@@ -570,7 +678,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
             if d == day { c.text } else { c.faint },
         );
         if d <= today {
-            ui.spot(r, &format!("{}: {}", weekday(d.weekday()), span(st.screen.total(d))), 9.0, Act::ScreenDay(d.days() - today.days())).role = Role::Radio(d == day);
+            ui.spot(r, &pair(weekday(d.weekday()), span(st.screen.total(d))), 9.0, Act::ScreenDay(d.days() - today.days())).role = Role::Radio(d == day);
         }
     }
     let top = st.screen.top(day, 6);
@@ -609,10 +717,11 @@ fn app_windows(ui: &mut Ui, id: &str) {
         let toggle = if p.playing { Button::Pause } else { Button::Play };
         super::home::transport_keys(ui, keys, p.playing, p.can_prev.then(|| cmd(Button::Previous)), p.can_play_pause.then(|| cmd(toggle)), p.can_next.then(|| cmd(Button::Next)));
     }
-    let rows = list.len().div_ceil(4).max(1);
+    let most = abreast(st, ui.ctx);
+    let rows = list.len().div_ceil(most).max(1);
     let step = ((area.h - 20.0) / rows as f32).min(176.0);
     for (n, w) in list.iter().enumerate() {
-        let r = rect(13.0 + (n % 4) as f32 * 236.0, 13.0 + (n / 4) as f32 * step, PREVIEW.0, step - 6.0);
+        let r = rect(13.0 + (n % most) as f32 * 236.0, 13.0 + (n / most) as f32 * step, PREVIEW.0, step - 6.0);
         let on = w.hwnd == st.active;
         if on {
             ui.chosen(r, 15.0, 0.18);
@@ -761,6 +870,13 @@ pub fn body(ui: &mut Ui, w: &What) {
     let c = ui.c;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
+        if st.cfg.ai.grouped {
+            for g in groups(st) {
+                group(ui, a.cut_top(group_height(&g)), &g);
+                a.cut_top(GAP);
+            }
+            return;
+        }
         let all: Vec<_> = plans(st).cloned().collect();
         let now = utc(st);
         for (i, p) in all.iter().enumerate() {
@@ -852,16 +968,26 @@ mod tests {
         let panel = What::Widget(Island::Ai);
         assert_eq!(size(&st, ctx, &panel).1, PAD * 2.0 + 34.0 + 210.0);
         for i in 1..=5 {
-            let w = Window { label: String::new(), used: 87.0, resets_at: utc(&st) + 4000, length: 7200 };
+            let w = Window { used: 87.0, resets_at: utc(&st) + 4000, length: 7200, ..Default::default() };
             st.accounts.push(Plan { id: i.to_string(), windows: vec![w], spare: 1, ..Default::default() });
             let cards = i as f32 * (26.0 + HEAD + LIMIT + 2.0 * LINE) + (i - 1) as f32 * GAP;
             assert_eq!(plans_height(&st), cards);
             assert_eq!(size(&st, ctx, &panel).1, PAD * 2.0 + 34.0 + cards);
         }
         assert_eq!(size(&st, Ctx { h: 520.0, ..ctx }, &panel).1, 430.0);
-        st.cfg.ai.accounts.insert("5".into(), Seat::Hidden);
+        st.cfg.ai.accounts.insert("5".into(), Showing::Hidden);
         assert_eq!(plans(&st).count(), 4);
         assert_eq!(size(&st, ctx, &panel).1, PAD * 2.0 + 34.0 + plans_height(&st));
+    }
+
+    #[test]
+    fn accounts_of_one_service_share_a_card() {
+        let mut st = example();
+        st.cfg.ai.grouped = true;
+        let plan = |name: &str, maker: &str, n| Plan { id: name.into(), name: name.into(), maker: maker.into(), windows: vec![Window::default(); n], ..Default::default() };
+        st.accounts = vec![plan("Claude", "Claude", 3), plan("Codex", "Codex", 2), plan("Claude work", "Claude", 2)];
+        assert_eq!(groups(&st).iter().map(|g| (g[0].maker.as_str(), g.len(), named(g))).collect::<Vec<_>>(), [("Claude", 2, true), ("Codex", 1, false)]);
+        assert_eq!(plans_height(&st), 2.0 * (26.0 + HEAD) + GAP + 2.0 * LINE + 4.0 * PAIR + NEXT);
     }
 
     #[test]
@@ -879,6 +1005,29 @@ mod tests {
             assert_eq!(days.len(), n, "on {h}");
             assert!(tall <= h - 90.0 && days.iter().all(|d| d.r.bottom() <= tall - PAD + 1.0));
         }
+    }
+
+    #[test]
+    fn previews_of_windows_leave_the_icons_of_an_upright_bar_free() {
+        use smooth_core::config::Edge;
+        let mut st = example();
+        for hwnd in 10..16 {
+            st.owner.insert(hwnd, "Player".into());
+            st.wins.push(Win { hwnd, ..st.wins[0].clone() });
+        }
+        let what = What::Windows("Player".into());
+        for (w, cols) in [(1920.0, 4), (1080.0, 4), (900.0, 3), (720.0, 2), (400.0, 1)] {
+            let ctx = Ctx { apps: 10, monitor: 1, w, h: 1920.0 };
+            for (edge, off) in [(Edge::Left, 12.0), (Edge::Right, w - 12.0 - 38.0)] {
+                st.cfg.bar.edge = edge;
+                let s = size(&st, ctx, &what);
+                assert_eq!(s.0, cols as f32 * 236.0 + 20.0, "on {w}");
+                let (icon, r) = (rect(off, 900.0, 38.0, 38.0), crate::layout::above(&st, ctx, rect(off, 900.0, 38.0, 38.0), s, 10.0));
+                assert!(r.x >= icon.right() || r.right() <= icon.x, "{edge:?} on {w}: {r:?}");
+            }
+        }
+        st.cfg.bar.edge = Edge::Bottom;
+        assert_eq!(size(&st, Ctx { apps: 10, monitor: 1, w: 720.0, h: 1280.0 }, &what).0, 4.0 * 236.0 + 20.0);
     }
 
     fn example() -> State {

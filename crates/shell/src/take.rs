@@ -51,6 +51,9 @@ pub fn start(link: &Link, load: Load) -> bool {
     OURS.store(true, Relaxed);
     let eyes = link.clone();
     let run = move || unsafe {
+        if let Load::Files(all) = &load {
+            all.iter().for_each(|f| smooth_platform::vault::lend(f));
+        }
         let ole = OleInitialize(None);
         let me = GetCurrentThreadId();
         // The button went down in one of our windows. Sharing the state of the input with that

@@ -16,6 +16,8 @@ const OWN: u64 = 1 << 30;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Gpu {
+    /// What Windows calls it until it starts again.
+    pub id: u64,
     pub name: String,
     /// 0–1.
     pub load: f32,
@@ -71,7 +73,7 @@ fn celsius(id: u64) -> Option<f32> {
     }
 }
 
-/// Holds the counters open, so keep it only as long as it is used.
+/// Holds the counters open until it may rest.
 #[derive(Default)]
 pub struct Cards {
     open: Option<(Counters, Counters)>,
@@ -83,8 +85,13 @@ pub struct Cards {
     shown: Option<u64>,
 }
 impl Cards {
-    /// The card that stands for all comes first.
-    pub fn sample(&mut self, celsius: bool) -> Vec<Gpu> {
+    /// Let go of the counters. How long the engines ran so far stays: without that the next reading has nothing to compare
+    /// with, and says that every card does nothing.
+    pub fn rest(&mut self) {
+        self.open = None;
+    }
+    /// The card that stands for all comes first: the one of that name, or else the busiest.
+    pub fn sample(&mut self, celsius: bool, wanted: &str) -> Vec<Gpu> {
         if self.open.is_none() {
             self.open = Counters::open(ENGINES, "*").zip(Counters::open(MEMORY, "*"));
         }
@@ -103,12 +110,17 @@ impl Cards {
         // One that was taken out no longer has memory.
         let here = |id: u64| used.iter().find(|u| u.0 == id);
         let mut all: Vec<_> = self.known.iter().filter_map(|(id, c)| Some((*id, c.as_ref()?, here(*id)?, self.load.card(*id)))).collect();
-        self.shown = self.choice.next(&all.iter().map(|c| (c.0, c.3)).collect::<Vec<_>>());
+        let busiest = self.choice.next(&all.iter().map(|c| (c.0, c.3)).collect::<Vec<_>>());
+        let wanted = all.iter().find(|c| c.1.name == wanted).map(|c| c.0);
+        self.shown = wanted.or(busiest);
+        // Asking wakes a card up. The one with the main screen is awake anyway.
+        let first = all.first().map(|c| c.0);
+        let celsius = celsius && (wanted.is_none() || wanted == first || wanted.is_some_and(|id| !self.choice.sleeps(id)));
         all.sort_by_key(|c| Some(c.0) != self.shown);
         all.into_iter()
             .map(|(id, c, (_, own, shared), load)| {
                 let (used, total) = if c.dedicated >= OWN { (*own, c.dedicated) } else { (own + shared, c.dedicated + c.shared) };
-                Gpu { name: c.name.clone(), load, used, total, celsius: (celsius && Some(id) == self.shown).then(|| self::celsius(id)).flatten() }
+                Gpu { id, name: c.name.clone(), load, used, total, celsius: (celsius && Some(id) == self.shown).then(|| self::celsius(id)).flatten() }
             })
             .collect()
     }
@@ -123,12 +135,25 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
     #[test]
+    #[ignore = "measures this computer, which has to draw something meanwhile"]
+    fn the_first_reading_after_a_pause_says_something() {
+        let mut c = Cards::default();
+        c.sample(false, "");
+        for _ in 0..3 {
+            c.rest();
+            std::thread::sleep(Duration::from_secs(1));
+            let v = c.sample(false, "");
+            println!("{v:?}");
+            assert!(v.iter().any(|g| g.load > 0.0));
+        }
+    }
+    #[test]
     #[ignore = "measures this computer"]
     fn what_a_reading_costs() {
         let mut c = Cards::default();
         for _ in 0..6 {
             let t = Instant::now();
-            let v = c.sample(false);
+            let v = c.sample(false, "");
             let plain = t.elapsed();
             let t = Instant::now();
             let id = c.shown.and_then(celsius);

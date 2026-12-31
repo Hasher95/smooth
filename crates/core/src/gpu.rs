@@ -1,5 +1,5 @@
 //! Graphics cards: how busy they are and who works them, from how long each of their engines ran for each program.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// An engine that worked for a program between two readings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +94,32 @@ impl Choice {
         self.now = Some(self.now.filter(stays).unwrap_or(best));
         self.now
     }
+    /// Has it had nothing to do lately? Then it may be switched off.
+    pub fn sleeps(&self, card: u64) -> bool {
+        self.usual.get(&card).is_none_or(|v| *v < 0.01)
+    }
+}
+
+/// How busy each card was lately. Another one can stand for all at any time, and it has its own past.
+#[derive(Default)]
+pub struct Past(HashMap<u64, VecDeque<f32>>);
+impl Past {
+    /// One more reading of all cards. Of each the last `n` are kept, and nothing of one that is gone.
+    pub fn next(&mut self, cards: impl Iterator<Item = (u64, f32)>, n: usize) {
+        let mut was = std::mem::take(&mut self.0);
+        for (id, load) in cards {
+            let mut loads = was.remove(&id).unwrap_or_default();
+            loads.push_back(load);
+            while loads.len() > n {
+                loads.pop_front();
+            }
+            self.0.insert(id, loads);
+        }
+    }
+    pub fn of(&self, card: u64) -> &VecDeque<f32> {
+        static NONE: VecDeque<f32> = VecDeque::new();
+        self.0.get(&card).unwrap_or(&NONE)
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +147,16 @@ mod tests {
         assert_eq!(e.next(2100, &[(one(1, 0), 1200)]).card(7), 0.0);
     }
     #[test]
+    fn each_card_has_its_own_past() {
+        let mut p = Past::default();
+        for i in 0..4 {
+            p.next([(1, 0.9), (2, i as f32 / 10.0)].into_iter(), 3);
+        }
+        assert_eq!((p.of(1), p.of(2)), (&VecDeque::from([0.9, 0.9, 0.9]), &VecDeque::from([0.1, 0.2, 0.3])));
+        p.next([(2, 0.5)].into_iter(), 3);
+        assert_eq!((p.of(1).len(), p.of(2).back()), (0, Some(&0.5)), "the first one was taken out");
+    }
+    #[test]
     fn a_card_stays_until_another_has_clearly_more_to_do() {
         let mut c = Choice::default();
         assert_eq!(c.next(&[]), None);
@@ -135,6 +171,7 @@ mod tests {
             c.next(&[(1, 0.03), (2, 0.0)]);
         }
         assert_eq!(c.next(&[(1, 0.03), (2, 0.0)]), Some(1), "the other one sleeps");
+        assert_eq!([1, 2, 3].map(|id| c.sleeps(id)), [false, true, true]);
         assert_eq!(c.next(&[(2, 0.0)]), Some(2), "it is gone");
     }
 }

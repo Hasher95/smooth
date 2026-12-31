@@ -1,8 +1,12 @@
 //! Reads the lists that programs hand to the taskbar for the menu of their button.
+use crate::util::{reg_u32, take};
 use smooth_core::jumps::{file_name, Group, Jump};
+use std::path::Path;
 use windows::core::*;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 
@@ -17,6 +21,27 @@ pub fn read(id: &str) -> Vec<Group> {
         Ok(m) if m.len() < 4 << 20 => std::fs::read(&file).map(|b| parse(&b)).unwrap_or_default(),
         _ => vec![],
     }
+}
+/// The files Windows itself remembers for that program, the last one first. Takes a while.
+pub fn recent(id: &str) -> Vec<String> {
+    const MOST: u32 = 20;
+    // "Show recently opened items" in the settings of Windows.
+    if reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Start_TrackDocs") == Some(0) {
+        return vec![];
+    }
+    let list = || -> Result<Vec<String>> {
+        unsafe {
+            let of: IApplicationDocumentLists = CoCreateInstance(&ApplicationDocumentLists, None, CLSCTX_INPROC_SERVER)?;
+            of.SetAppID(&HSTRING::from(id))?;
+            let all: IObjectArray = of.GetList(ADLT_RECENT, MOST)?;
+            let path = |i| all.GetAt::<IShellItem>(i).and_then(|f| f.GetDisplayName(SIGDN_FILESYSPATH)).map(take);
+            Ok((0..all.GetCount()?).filter_map(|i| path(i).ok()).collect())
+        }
+    };
+    // Looking for one on the network or on a stick could wake something up.
+    let fixed = crate::stats::fixed();
+    let here = |f: &String| matches!(f.as_bytes(), [d, b':', b'\\', ..] if fixed.contains(&(d.to_ascii_uppercase() as char)));
+    list().unwrap_or_default().into_iter().filter(|f| here(f) && Path::new(f).is_file()).collect()
 }
 
 struct Reader(IStream);
@@ -58,7 +83,9 @@ impl Reader {
             let (mut exe, mut args) = ([0u16; 1024], [0u16; 4096]);
             let _ = l.GetPath(&mut exe, std::ptr::null_mut(), 0);
             let _ = l.GetArguments(&mut args);
-            Some(Jump { label, exe: crate::util::text(&exe), args: crate::util::text(&args) })
+            // One that leads to no program is of no use here.
+            let exe = crate::util::text(&exe);
+            Some(Jump { label: if exe.is_empty() { String::new() } else { label }, exe, args: crate::util::text(&args) })
         }
     }
 }

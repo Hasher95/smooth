@@ -54,8 +54,9 @@ impl Date {
         r.d = self.d.min(r.month_len());
         r
     }
-    pub fn week_start(&self, monday: bool) -> Self {
-        self.add(-(if monday { self.weekday() } else { (self.weekday() + 1) % 7 } as i64))
+    /// The day its week began, when weeks begin with that weekday.
+    pub fn week_start(&self, first: usize) -> Self {
+        self.add(-(((self.weekday() + 7 - first) % 7) as i64))
     }
     pub fn at(&self, minutes: i64) -> i64 {
         self.days() * DAY + minutes * 60
@@ -178,8 +179,9 @@ mod tests {
             assert_eq!(Date::from_days(z).days(), z);
         }
         assert_eq!(Date::new(2026, 12, 24).weekday(), 3); // Thursday
-        assert_eq!(Date::new(2026, 12, 24).week_start(true), Date::new(2026, 12, 21));
-        assert_eq!(Date::new(2026, 12, 24).week_start(false), Date::new(2026, 12, 20));
+        assert_eq!(Date::new(2026, 12, 24).week_start(0), Date::new(2026, 12, 21));
+        assert_eq!(Date::new(2026, 12, 24).week_start(6), Date::new(2026, 12, 20));
+        assert_eq!([24, 25, 26].map(|d| Date::new(2026, 12, d).week_start(5).d), [19, 19, 26]);
         assert_eq!(Date::new(2026, 1, 31).add_months(1), Date::new(2026, 2, 28));
         assert_eq!(Date::new(2026, 1, 15).add_months(-1), Date::new(2025, 12, 15));
     }

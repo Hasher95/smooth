@@ -3,6 +3,7 @@
 use crate::image::{self, Pixels};
 use crate::util::{hwnd, id, text};
 use crate::Post;
+use smooth_core::config::tray_key;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -56,12 +57,12 @@ fn pin_key(r: &Request, by_guid: bool) -> String {
     }
     let h = hwnd(r.hwnd);
     if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
-        return format!("app:{}:{}", crate::util::file_stem(&path).to_lowercase(), r.uid);
+        return tray_key(&format!("app:{}", crate::util::file_stem(&path).to_lowercase()), r.uid);
     }
     // A higher-integrity process may not allow a query for its executable.
     let mut name = [0u16; 256];
     let len = unsafe { GetClassNameW(h, &mut name) };
-    format!("class:{}:{}", String::from_utf16_lossy(&name[..len as usize]), r.uid)
+    tray_key(&format!("class:{}", String::from_utf16_lossy(&name[..len as usize])), r.uid)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -317,7 +318,7 @@ fn without_icon(windows: impl IntoIterator<Item = isize>, icons: &[Icon], pid: i
 /// since is asked like any other.
 #[derive(Default)]
 struct Asked(HashMap<isize, u8>);
-const TRIES: u8 = 5;
+const TRIES: u8 = 8;
 impl Asked {
     /// May this one be asked once more?
     fn again(&mut self, w: isize) -> bool {
@@ -451,6 +452,24 @@ fn sh_shared() -> Option<&'static ShShared> {
 
 fn appbar_needs_remarshal(cb_data: u32, msg: &AppBarMsg) -> bool {
     cb_data as usize == size_of::<AppBarMsg>() && msg.data.size as usize == size_of::<AppBarDataV2>() && msg.shared != 0 && msg.source_pid != 0
+}
+
+/// Explorer's taskbar is set to hide itself while ours is there, but it never comes back at the edge. Told that it waits
+/// there, Windows Terminal leaves a gap for it when maximised. Bars of other programs that hide are a different matter.
+unsafe fn answer_appbar(w: WPARAM, c: &COPYDATASTRUCT) -> LRESULT {
+    let answer = unsafe { forward_appbar(w, c) };
+    let about_hiding = !c.lpData.is_null() && c.cbData as usize == size_of::<AppBarMsg>() && {
+        let msg = unsafe { std::ptr::read_unaligned(c.lpData as *const AppBarMsg) };
+        matches!(msg.message, ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX)
+    };
+    if about_hiding && answer.0 != 0 && crate::taskbar::hidden() && names(answer, &crate::taskbar::explorer_bars()) {
+        return LRESULT(0);
+    }
+    answer
+}
+/// Is a window among these? Only the lower half of a handle counts, and an answer may bring no more along.
+fn names(answer: LRESULT, bars: &[HWND]) -> bool {
+    bars.iter().any(|b| id(*b) as u32 == answer.0 as u32)
 }
 
 /// `SHAppBarMessage` allocates its shared `APPBARDATA` block for whichever process owns the
@@ -612,6 +631,8 @@ const RAISE: usize = 1;
 const CALL: usize = 2;
 /// Not every program hears the first call, above all while Windows is still starting. Seconds between the ones after it.
 const CALLS: [u32; 3] = [3, 12, 40];
+/// Somebody looks at the icons, and one may be missing.
+const LOOK: usize = 3;
 
 /// Windows of other programs that may have an icon. Many keep it in a window that only takes messages, which no broadcast
 /// reaches. Explorer has none that we would miss.
@@ -649,7 +670,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         return LRESULT(at);
                     }
                 }
-                let through = if c.dwData == 0 { forward_appbar(w, c) } else { forward(m, w, l) };
+                let through = if c.dwData == 0 { answer_appbar(w, c) } else { forward(m, w, l) };
                 if c.dwData != 1 || c.lpData.is_null() {
                     return through;
                 }
@@ -706,6 +727,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     Some(host.asked.missing(windows, &host.icons, window_pid))
                 });
                 call(ask.unwrap_or_default());
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == LOOK => {
+                let windows = owners();
+                call(HOST.with_borrow_mut(|host| host.as_mut().map(|host| host.asked.missing(windows, &host.icons, window_pid))).unwrap_or_default());
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -822,6 +848,13 @@ pub fn start(post: Post<Event>) {
         WINDOW.store(0, Relaxed);
         let _ = UnregisterClassW(w!("Shell_TrayWnd"), Some(hi.into()));
     });
+}
+/// Ask the programs without an icon once more, as long as they were not asked too often already.
+pub fn ask_again() {
+    let h = WINDOW.load(Relaxed);
+    if h != 0 {
+        let _ = unsafe { PostMessageW(Some(hwnd(h)), WM_TIMER, WPARAM(LOOK), LPARAM(0)) };
+    }
 }
 pub fn stop() {
     let h = WINDOW.load(Relaxed);
@@ -1207,6 +1240,14 @@ mod tests {
         assert_eq!(parse(&[]), None);
         assert_eq!(parse(&[1; 40]), None);
         assert!(parse(&wire(ADD, 1, 0, "a")[..40]).is_some_and(|r| r.tip.is_empty()));
+    }
+    #[test]
+    fn only_the_hidden_taskbar_is_no_bar_that_waits() {
+        let bars = [hwnd(0x1_04D2), hwnd(-0x7FFF_FF00)];
+        assert!(names(LRESULT(0x1_04D2), &bars));
+        assert!(names(LRESULT(0x8000_0100), &bars), "without the sign");
+        assert!(!names(LRESULT(0x1_04D3), &bars), "the bar of another program");
+        assert!(!names(LRESULT(0x1_04D2), &[]));
     }
     #[test]
     fn appbar_wire_layout_matches_windows() {

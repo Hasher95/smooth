@@ -1,7 +1,7 @@
 //! What typing in Start finds.
 use crate::state::*;
 use crate::ui::g;
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{pair, tr};
 use smooth_core::removal::Remove;
 use smooth_core::{calc, quickadd, search};
 use smooth_platform::apps::App;
@@ -146,7 +146,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let days = quickadd::sum(q, smooth_core::date::Date::of(st.now));
     if let Some(sum) = days {
         let (title, sub, copy) = match sum {
-            quickadd::Sum::Day(d) => (smooth_core::i18n::capital(&smooth_core::i18n::long_date(d)), d.key(), d.key()),
+            quickadd::Sum::Day(d) => (smooth_core::i18n::capital(&st.long_date(d)), d.key(), d.key()),
             quickadd::Sum::Days(n) => (smooth_core::i18n::plural(n, "day", "days"), q.to_string(), n.to_string()),
         };
         v.push(hit(&title, &sub, IconRef::Glyph(g::CALENDAR), tr("Result"), Act::Copy(copy), 1000));
@@ -159,7 +159,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
     if let Some((name, url)) = search::shortcut(q) {
-        v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
+        v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let other = search::other_layout(q);
     // Typed in the other layout by mistake. What was typed right comes first.
@@ -204,12 +204,18 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
+    // "Windows recovery" is the page "Recovery", while "Windows Update" has it in its name.
+    let bare = q.get(..8).filter(|w| w.eq_ignore_ascii_case("windows ")).map(|w| q[w.len()..].trim_start());
     for (name, also, url, glyph) in PAGES {
-        // Exactly, and more than letters here and there: there are many of them.
-        let called = [*also, tr(also)].into_iter().flat_map(|w| w.split(", ")).filter_map(|w| search::score_exact(q, w)).max().filter(|s| *s > 230 * words.len() as i32);
         let tool = !url.contains(':');
-        let file = tool.then(|| search::program_score(q, url)).flatten();
-        let Some(s) = score(tr(name)).max(score(name)).max(called.map(|s| s - 25)).max(file) else { continue };
+        let found = |q: &str| {
+            // Exactly, and more than letters here and there: there are many of them.
+            let enough = 230 * q.split_whitespace().count() as i32;
+            let called = [*also, tr(also)].into_iter().flat_map(|w| w.split(", ")).filter_map(|w| search::score_exact(q, w)).max().filter(|s| *s > enough);
+            let file = tool.then(|| search::program_score(q, url)).flatten();
+            search::score(q, tr(name)).max(search::score(q, name)).max(called.map(|s| s - 25)).max(file)
+        };
+        let Some(s) = found(q).max(bare.and_then(found)).max(mistaken(tr(name))).max(mistaken(name)) else { continue };
         // Windows has some of its tools among its apps.
         if tool && st.apps.iter().any(|a| a.target.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(url))) {
             continue;
@@ -344,6 +350,21 @@ mod tests {
             assert!(found.len() == 1 && results(&st, q)[0].title == name, "{q}");
         }
         assert!(!results(&st, "rkm").iter().any(|h| h.title == "Colours"), "letters here and there are not enough");
+    }
+    #[test]
+    fn a_page_is_found_with_windows_in_front() {
+        let st = state();
+        let first = |q: &str| results(&st, q)[0].title.clone();
+        for (typed, page) in [
+            ("windows recovery", "Recovery"),
+            ("Windows restore point", "Create a restore point"),
+            ("windows bluetooth", "Bluetooth and devices"),
+            ("windows sound", "Sound"),
+            ("windows update", "Windows Update"),
+        ] {
+            assert_eq!(first(typed), page, "{typed}");
+        }
+        assert!(!results(&st, "windows notepad").iter().any(|h| h.title == "Notepad"), "only what belongs to Windows");
     }
     #[test]
     fn a_program_is_found_by_its_file() {

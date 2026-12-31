@@ -38,6 +38,10 @@ impl Rect {
     pub fn scale(&self, k: f32) -> Rect {
         rect(self.x * k, self.y * k, self.w * k, self.h * k)
     }
+    /// Where this is when an area of that width is laid out from right to left.
+    pub fn mirror(&self, w: f32) -> Rect {
+        rect(w - self.right(), self.y, self.w, self.h)
+    }
     /// Take a strip off one side; `self` keeps the rest.
     pub fn cut_top(&mut self, h: f32) -> Rect {
         let h = h.min(self.h);
@@ -70,5 +74,16 @@ impl Rect {
     }
     pub fn center(&self, w: f32, h: f32) -> Rect {
         rect(self.cx() - w / 2.0, self.cy() - h / 2.0, w, h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mirrored_twice_is_where_it_was() {
+        let r = rect(10.0, 5.0, 30.0, 20.0);
+        assert_eq!(r.mirror(100.0), rect(60.0, 5.0, 30.0, 20.0));
+        assert_eq!(r.mirror(100.0).mirror(100.0), r);
     }
 }

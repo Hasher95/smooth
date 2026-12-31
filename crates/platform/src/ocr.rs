@@ -2,7 +2,10 @@
 use windows::core::*;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::{FileAccessMode, StorageFile};
+use windows::Storage::Streams::IRandomAccessStream;
+use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::System::WinRT::{CreateRandomAccessStreamOverStream, BSOS_DEFAULT};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
 /// For one of the user's languages, or else for any that is installed. An error if there is none.
 fn engine() -> Result<OcrEngine> {
@@ -17,8 +20,11 @@ pub fn ready() -> bool {
 }
 /// A line of text for each line in the picture; none if there are no words in it. Takes a while.
 pub fn read(path: &str) -> Result<Vec<String>> {
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
-    let stream = file.OpenAsync(FileAccessMode::Read)?.join()?;
+    let bytes = crate::vault::read(path)?;
+    let stream: IRandomAccessStream = unsafe {
+        let s = SHCreateMemStream(Some(&bytes)).ok_or(Error::from(E_OUTOFMEMORY))?;
+        CreateRandomAccessStreamOverStream(&s, BSOS_DEFAULT)?
+    };
     let picture = BitmapDecoder::CreateAsync(&stream)?.join()?.GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)?.join()?;
     let found = engine()?.RecognizeAsync(&picture)?.join()?;
     Ok(found.Lines()?.into_iter().filter_map(|l| l.Text().ok()).map(|t| t.to_string()).collect())

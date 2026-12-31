@@ -274,7 +274,10 @@ pub fn match_window(aumid: &str, exe: &str, title: &str, was: &str, apps: &[(&st
         (has(&title, &name) || has(&name, &title)).then_some((short, std::cmp::Reverse(long)))
     };
     let file = program.rsplit('\\').next().unwrap_or_default().to_lowercase();
-    let titled = all().filter(|j| alike(j).is_some()).max_by_key(alike);
+    let best = all().filter_map(|j| alike(&j)).max();
+    let mut titled = all().filter(|j| best.is_some() && alike(j) == best);
+    // "Game" fits "Game Tracker" as well as "Game Overlay", so it says nothing.
+    let titled = titled.next().filter(|first| titled.all(|j| words(shared[j]) == words(shared[*first])));
     titled.or_else(|| all().find(|j| apps[*j].0 == was)).or_else(|| all().find(|j| words(shared[*j]) == words(own_name(&file))))
 }
 
@@ -629,6 +632,21 @@ mod tests {
         assert_eq!(match_window("", window, "Loading", "", &apps, &[]), Some(0));
         // Pinned from such a window, it does not become the first app either.
         assert_eq!(mend(&s(&[window, "Guide"]), &[], &apps, &shared), s(&[window, "Guide"]));
+    }
+    #[test]
+    fn a_title_that_fits_two_apps_names_none() {
+        let launcher = r"C:\Overwolf\OverwolfLauncher.exe";
+        let window = r"C:\Overwolf\0.300\OverwolfBrowser.exe";
+        let apps = [("Tracker", launcher), ("Overlay", launcher)];
+        let shared = ["Game Tracker", "Game Overlay"];
+        let of = |title: &str, was: &str| match_window("", window, title, was, &apps, &shared).map(|i| apps[i].0);
+        assert_eq!(of("Game", ""), None);
+        assert_eq!(of("Game", "Tracker"), Some("Tracker"), "it stays where it was");
+        assert_eq!(of("Game", "Overlay"), Some("Overlay"));
+        assert_eq!(of("Game Tracker", "Overlay"), Some("Tracker"), "a clear title still counts more");
+        // The same shortcut twice is one app, whichever is taken.
+        let twice = [("A", launcher), ("B", launcher), ("Safe", launcher)];
+        assert_eq!(match_window("", window, "Paint", "", &twice, &["Paint", "PAINT", "Paint safe mode"]), Some(0));
     }
     #[test]
     fn an_app_with_a_second_shortcut_keeps_its_windows() {

@@ -62,6 +62,12 @@ const HINTS: &[&str] = &[
     "확인 코드",
 ];
 
+/// Those of them that say nothing about what the code is for. It may belong to an order, a parcel or a discount.
+const PLAIN: &[&str] = &["code", "verify", "kod", "kodu", "kodem", "código", "codigo", "codice", "код", "kód"];
+fn to_sign_in(words: &str) -> bool {
+    HINTS.iter().any(|h| !PLAIN.contains(h) && words.contains(h))
+}
+
 /// The small letter, but a plain `i` for the Turkish `İ`, which would get a second dot that no hint has.
 fn small(c: char) -> impl Iterator<Item = char> {
     (if c == 'İ' { 'i' } else { c }).to_lowercase()
@@ -114,12 +120,15 @@ fn said_to_be(before: &str, after: &str) -> bool {
     [":", "：", " is", " to", "是", "为", "為", "は"].iter().any(|s| before.strip_suffix(s).is_some_and(|b| NAMES.iter().any(|n| b.trim_end().ends_with(n))))
 }
 /// The other way around: "2024 is your login code". Close to it, as "2026 is your year to learn to code" is about the year.
-fn said_after(after: &str) -> bool {
+/// Returns what the code is called, with a word more: "to Twój kod weryfikacyjny".
+fn said_after(after: &str) -> Option<String> {
     const YOURS: [&str; 14] = ["is your", "to twój", "to twoj", "ist dein", "ist ihr", "est votre", "est ton", "es tu", "es su", "è il tuo", "è il suo", "é o seu", "é o teu", "je váš"];
     let after = after.to_lowercase();
     let sentence = after.split(['.', ',', ':', ';', '!', '?', '\n']).next().unwrap_or("");
-    let rest = YOURS.iter().find_map(|y| sentence.strip_prefix(' ')?.strip_prefix(y)?.strip_prefix(' '));
-    rest.is_some_and(|r| r.split_whitespace().take(4).any(|w| NAMES.iter().any(|n| w.ends_with(n))))
+    let rest = YOURS.iter().find_map(|y| sentence.strip_prefix(' ')?.strip_prefix(y)?.strip_prefix(' '))?;
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let name = words.iter().take(4).position(|w| NAMES.iter().any(|n| w.ends_with(n)))?;
+    Some(words[..words.len().min(name + 2)].join(" "))
 }
 
 pub fn find(text: &str) -> Option<String> {
@@ -169,26 +178,34 @@ pub fn find(text: &str) -> Option<String> {
         }
     }
     // "482 913" and "482-913" are one code.
-    let mut cands: Vec<(usize, String)> = Vec::new();
+    let mut cands: Vec<(usize, usize, String)> = Vec::new();
     for w in toks.windows(2) {
         let d3 = |t: &str| t.len() == 3 && t.bytes().all(|c| c.is_ascii_digit());
         if d3(&w[0].1) && d3(&w[1].1) && w[1].0 == w[0].0 + 4 && !w[0].2 && !w[1].2 {
-            cands.push((w[0].0, format!("{}{}", w[0].1, w[1].1)));
+            cands.push((w[0].0, w[0].0 + 7, format!("{}{}", w[0].1, w[1].1)));
         }
     }
     let part = |r: &[char]| r.iter().collect::<String>();
     let year = |at: usize, t: &str| {
         let after = part(&bytes[at + 4..]);
-        like_a_year(t) && !said_to_be(&part(&bytes[..at]), &after) && !said_after(&after)
+        like_a_year(t) && !said_to_be(&part(&bytes[..at]), &after) && said_after(&after).is_none()
     };
-    cands.extend(toks.iter().filter(|t| !t.2 && plausible(&t.1) && !year(t.0, &t.1)).map(|t| (t.0, t.1.clone())));
+    cands.extend(toks.iter().filter(|t| !t.2 && plausible(&t.1) && !year(t.0, &t.1)).map(|t| (t.0, t.0 + t.1.len(), t.1.clone())));
     // "No 771204, code 482913": the one right behind the word, although the other may be as near.
     let named = |at: usize| {
         let before: String = bytes[..at].iter().copied().flat_map(small).collect();
         let word = before.trim_end_matches([' ', ':', '：']).rsplit(char::is_whitespace).next().unwrap_or("");
         HINTS.iter().any(|h| word.contains(h))
     };
-    cands.into_iter().min_by_key(|(at, c)| (c.len() != 6, !named(*at), (*at as i64 - hint_at as i64).abs())).map(|c| c.1)
+    // "Order 771204. Your verification code is 7391": what is said to be for signing in counts more than six digits.
+    let sure = |at: usize, end: usize| {
+        let (before, after) = (part(&bytes[..at]), part(&bytes[end..]));
+        let low: String = before.chars().flat_map(small).collect();
+        let sentence = low.trim_end_matches([' ', ':', '：']).rsplit(['.', ',', ':', ';', '!', '?', '\n', '。', '，', '；', '！', '？']).next().unwrap_or("");
+        let words: Vec<&str> = [" is", " to"].iter().find_map(|s| sentence.strip_suffix(s)).unwrap_or(sentence).split_whitespace().collect();
+        (named(at) || said_to_be(&before, &after)) && to_sign_in(&words[words.len().saturating_sub(3)..].join(" ")) || said_after(&after).is_some_and(|name| to_sign_in(&name))
+    };
+    cands.into_iter().min_by_key(|(at, end, c)| (!sure(*at, *end), c.len() != 6, !named(*at), (*at as i64 - hint_at as i64).abs())).map(|c| c.2)
 }
 
 #[cfg(test)]
@@ -290,6 +307,34 @@ mod tests {
         }
         for code in ["482 913", "482-913"] {
             assert_eq!(find(&format!("Your login code is {code}")).as_deref(), Some("482913"), "{code}");
+        }
+    }
+    #[test]
+    fn what_is_for_signing_in_counts_more_than_six_digits() {
+        for (text, code) in [
+            ("Order 771204. Your verification code is 7391", "7391"),
+            ("Verification code: 7391. Your reference number is 771204", "7391"),
+            ("7391 is your verification code. Reference 771204", "7391"),
+            ("7391 to Twój kod weryfikacyjny. Zamówienie 771204", "7391"),
+            ("Reference 7391. Your verification code is 482913", "482913"),
+            ("Your login code is 482 913. Reference 771204", "482913"),
+            ("Reference 771204. Login code 7391", "7391"),
+            ("Reference 771204. Your sign in code is 7391", "7391"),
+            ("Reference 771204. Kod weryfikacyjny: 7391", "7391"),
+            ("Reference 771204. One-time passcode: 7391", "7391"),
+            ("Reference 771204. Verification code: 482-913", "482913"),
+            ("Reference 771204. 482 913 is your verification code", "482913"),
+            ("Verification required. Enter 482913 or contact support at 7391", "482913"),
+            ("Order code 7391. Your 6-digit sign-in number is 482913", "482913"),
+            ("Postal code 7391. Your login code is 482913", "482913"),
+            ("Promo code 7391. Verify your account with 482913", "482913"),
+            ("Login help: order code 7391. Your code is 482913", "482913"),
+            ("Your verification code is 7391. Promo code 482913", "7391"),
+            ("7391 is your order code. 482913 is your verification code", "482913"),
+            ("Login confirmed and order code 7391. Your 6-digit sign-in number is 482913", "482913"),
+            ("7391 is your order code and verification starts now. Enter 482913", "482913"),
+        ] {
+            assert_eq!(find(text).as_deref(), Some(code), "{text}");
         }
     }
     #[test]

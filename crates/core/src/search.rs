@@ -5,25 +5,41 @@ pub fn fold(c: char) -> char {
         return c.to_ascii_lowercase();
     }
     match c.to_lowercase().next().unwrap_or(c) {
-        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ả' | 'ạ' => 'a',
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ā' | 'ả' | 'ạ' => 'a',
         'ằ' | 'ẳ' | 'ẵ' | 'ắ' | 'ặ' | 'ầ' | 'ẩ' | 'ẫ' | 'ấ' | 'ậ' => 'a',
         'ć' | 'ç' | 'č' => 'c',
         'ď' | 'đ' => 'd',
-        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
-        'ğ' => 'g',
-        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-        'ł' | 'ľ' | 'ĺ' => 'l',
-        'ń' | 'ñ' | 'ň' => 'n',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ē' | 'ė' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
+        'ğ' | 'ģ' => 'g',
+        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ī' | 'į' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ķ' => 'k',
+        'ł' | 'ľ' | 'ĺ' | 'ļ' => 'l',
+        'ń' | 'ñ' | 'ň' | 'ņ' => 'n',
         'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ỏ' | 'ọ' => 'o',
         'ồ' | 'ổ' | 'ỗ' | 'ố' | 'ộ' | 'ơ' | 'ờ' | 'ở' | 'ỡ' | 'ớ' | 'ợ' => 'o',
         'ř' | 'ŕ' => 'r',
         'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
         'ť' | 'ț' | 'ţ' => 't',
-        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ủ' | 'ũ' | 'ụ' => 'u',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ū' | 'ų' | 'ủ' | 'ũ' | 'ụ' => 'u',
         'ư' | 'ừ' | 'ử' | 'ữ' | 'ứ' | 'ự' => 'u',
         'ź' | 'ż' | 'ž' => 'z',
         'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
         'ё' => 'е',
+        'ά' => 'α',
+        'έ' => 'ε',
+        'ή' => 'η',
+        'ί' | 'ϊ' | 'ΐ' => 'ι',
+        'ό' => 'ο',
+        'ύ' | 'ϋ' | 'ΰ' => 'υ',
+        'ώ' => 'ω',
+        'ς' => 'σ',
+        // Arabic is typed without the signs on its letters, and a Persian keyboard has two letters of its own.
+        'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
+        'ي' | 'ى' | 'ئ' => 'ی',
+        'ك' => 'ک',
+        'ة' => 'ه',
+        'ؤ' => 'و',
+        '\u{660}'..='\u{669}' | '\u{6f0}'..='\u{6f9}' => (b'0' + (c as u32 & 15) as u8) as char,
         c => c,
     }
 }
@@ -39,9 +55,10 @@ fn both(c: char) -> Option<[char; 2]> {
         _ => return None,
     })
 }
-/// Some keyboards write an accent behind its letter, as a character of its own.
+/// Some keyboards write an accent behind its letter, as a character of its own. So are the short vowels of Arabic, the line
+/// that makes a word longer, and what keeps two Persian letters apart, which many leave out.
 fn accent(c: &char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}')
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200c}')
 }
 fn letters(text: &str) -> Vec<char> {
     let mut out = Vec::with_capacity(text.len());
@@ -107,9 +124,8 @@ fn rank(query: &str, name: &str, slips: bool) -> Option<i32> {
 
 /// Whether each word of `query` is somewhere in one of the texts.
 pub fn mentions(query: &str, texts: &[&str]) -> bool {
-    let low = |s: &str| s.chars().map(fold).collect::<String>();
-    let texts: Vec<String> = texts.iter().map(|t| low(t)).collect();
-    query.split_whitespace().all(|w| texts.iter().any(|t| t.contains(&low(w))))
+    let texts: Vec<String> = texts.iter().map(|t| plain(t)).collect();
+    query.split_whitespace().map(plain).all(|w| texts.iter().any(|t| t.contains(&w)))
 }
 
 fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
@@ -271,6 +287,9 @@ mod tests {
         let row = ["Automatyczne ukrywanie", "Hide by itself", "Dotknij krawędzi"];
         assert!(["ukryw", "HIDE", "krawedzi hide", " "].iter().all(|q| mentions(q, &row)));
         assert!(!mentions("hide clock", &row));
+        for (typed, text) in [("grösse", "Größe"), ("grosse", "Größe"), ("schliessen", "Fenster schließen"), ("größe", "Groesse, Grösse"), ("kich thuoc", "Ki\u{301}ch thu\u{31b}o\u{301}c")] {
+            assert!(mentions(typed, &[text]), "{typed}");
+        }
     }
     #[test]
     fn ranks() {
@@ -302,7 +321,7 @@ mod tests {
     }
     #[test]
     fn every_language_can_be_typed_plainly() {
-        // Turkish, Vietnamese and Russian.
+        // Turkish, Vietnamese, Russian, Latvian, Lithuanian and Greek.
         for (typed, name) in [
             ("dogrulama", "Doğrulama"),
             ("isik", "Işık"),
@@ -312,6 +331,15 @@ mod tests {
             ("trinh duyet", "Trình duyệt"),
             ("dieu khien", "Điều khiển"),
             ("елка", "Ёлка"),
+            ("isinajumtaustini", "Īsinājumtaustiņi"),
+            ("irenginiu tvarkytuve", "Įrenginių tvarkytuvė"),
+            ("ηχοσ", "Ήχος"),
+            ("ρολοι", "Ρολόι"),
+            ("الاعدادات", "الإعدادات"),
+            ("نافذه", "نافذة"),
+            ("مؤقت", "مُؤقّت"),
+            ("پیشنمایش", "پيش\u{200c}نمايش"),
+            ("ويندوز 11", "ویندوز ۱۱"),
         ] {
             assert!(score(typed, name).is_some(), "{typed}");
             assert_eq!(score(typed, name), score(name, name), "{typed}");

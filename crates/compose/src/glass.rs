@@ -37,19 +37,19 @@ pub enum Backdrop {
     Solid,
 }
 
-/// One drop-shadow preset: nine-grid brush, reach and vertical drop (negative = upward), in physical pixels.
+/// One drop-shadow preset: nine-grid brush, reach and 2D drop (negative = up/left), in physical pixels.
 #[derive(Clone)]
 pub struct Shadow {
     pub brush: CompositionNineGridBrush,
     pub reach: f32,
-    pub drop: f32,
+    pub drop: (f32, f32),
 }
 
 impl Shadow {
-    fn new(gfx: &Rc<Gfx>, reach: f32, corner: f32, drop: f32, strength: f32) -> Result<Shadow> {
-        let abs_drop = drop.abs();
-        let left_right = reach + corner;
-        let top_bot = reach + abs_drop + corner;
+    fn new(gfx: &Rc<Gfx>, reach: f32, corner: f32, drop: (f32, f32), strength: f32) -> Result<Shadow> {
+        let (adx, ady) = (drop.0.abs(), drop.1.abs());
+        let left_right = reach + adx + corner;
+        let top_bot = reach + ady + corner;
         let w = (left_right * 2.0).round() as u32 + 2;
         let h = (top_bot * 2.0).round() as u32 + 2;
         let px = shadow_pixels(w, h, reach, corner, drop, strength);
@@ -156,15 +156,16 @@ pub struct GlassStyle {
 }
 
 impl GlassStyle {
-    /// `round`: 1 for a shadow of round corners, 0 for one of square ones. `up`: cast upward for a top bar.
-    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, look: GlassLook, scale: f32, (strength, round): (f32, f32), up: bool) -> Result<GlassStyle> {
+    /// `round`: 1 for a shadow of round corners, 0 for one of square ones. `way`: where it falls, `(0, 1)` is down.
+    pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, look: GlassLook, scale: f32, (strength, round): (f32, f32), way: (f32, f32)) -> Result<GlassStyle> {
         let s = shadow_strength(look, matches!(backdrop, Backdrop::Solid), strength);
-        let sign = if up { -1.0 } else { 1.0 };
+        let d_panel = (2.0 * scale).round();
+        let d_small = (1.5 * scale).round();
         let (shadow, close, compact) = if s > 0.0 {
             (
-                Some(Shadow::new(gfx, (18.0 * scale).round(), (24.0 * scale * round).round(), sign * (2.0 * scale).round(), s * 0.76)?),
-                Some(Shadow::new(gfx, (14.0 * scale).round(), (20.0 * scale * round).round(), sign * (1.5 * scale).round(), s * 0.64)?),
-                Some(Shadow::new(gfx, (14.0 * scale).round(), (11.0 * scale * round).round(), sign * (1.5 * scale).round(), s * 0.68)?),
+                Some(Shadow::new(gfx, (18.0 * scale).round(), (24.0 * scale * round).round(), (way.0 * d_panel, way.1 * d_panel), s * 0.76)?),
+                Some(Shadow::new(gfx, (14.0 * scale).round(), (20.0 * scale * round).round(), (way.0 * d_small, way.1 * d_small), s * 0.64)?),
+                Some(Shadow::new(gfx, (14.0 * scale).round(), (11.0 * scale * round).round(), (way.0 * d_small, way.1 * d_small), s * 0.68)?),
             )
         } else {
             (None, None, None)
@@ -180,15 +181,20 @@ fn rounded_box_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32)
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
-fn shadow_pixels(w: u32, h: u32, reach: f32, corner: f32, drop: f32, strength: f32) -> Vec<u8> {
+fn shadow_pixels(w: u32, h: u32, reach: f32, corner: f32, drop: (f32, f32), strength: f32) -> Vec<u8> {
     let (wf, hf) = (w as f32, h as f32);
-    let (gy0, gy1, sy0, sy1) = if drop >= 0.0 {
-        (reach, hf - reach - drop, reach + drop, hf - reach)
+    let (gx0, gx1, sx0, sx1) = if drop.0 >= 0.0 {
+        (reach, wf - reach - drop.0, reach + drop.0, wf - reach)
     } else {
-        let ad = -drop;
+        let ad = -drop.0;
+        (reach + ad, wf - reach, reach, wf - reach - ad)
+    };
+    let (gy0, gy1, sy0, sy1) = if drop.1 >= 0.0 {
+        (reach, hf - reach - drop.1, reach + drop.1, hf - reach)
+    } else {
+        let ad = -drop.1;
         (reach + ad, hf - reach, reach, hf - reach - ad)
     };
-    let (gx0, gx1, sx0, sx1) = (reach, wf - reach, reach, wf - reach);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -258,7 +264,7 @@ pub struct Glass {
     visible: Cell<bool>,
     pressed: Cell<bool>,
     bare: Cell<bool>,
-    lifted: Cell<f32>,
+    lifted: Cell<(f32, f32)>,
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
@@ -284,7 +290,7 @@ impl Glass {
         let pos2 = expr(&HSTRING::from(POS))?;
         let pos3 = expr(&HSTRING::from("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?;
         let size = expr(h!("Vector2(g.w, g.h)"))?;
-        let radius = expr(h!("Vector2(Min(g.r, g.h / 2), Min(g.r, g.h / 2))"))?;
+        let radius = expr(h!("Vector2(Min(g.r, Min(g.w, g.h) / 2), Min(g.r, Min(g.w, g.h) / 2))"))?;
 
         let geo = c.CreateRoundedRectangleGeometry()?;
         geo.StartAnimation(h!("Offset"), &pos2)?;
@@ -313,7 +319,7 @@ impl Glass {
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0), Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
@@ -340,7 +346,7 @@ impl Glass {
             visible: Cell::new(false),
             pressed: Cell::new(false),
             bare: Cell::new(false),
-            lifted: Cell::new(0.0),
+            lifted: Cell::new((0.0, 0.0)),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
             beat: RefCell::new(None),
@@ -561,9 +567,11 @@ impl Glass {
             return self.shadow.SetBrush(None::<&CompositionBrush>);
         };
         self.shadow.SetBrush(&s.brush)?;
-        let (r, top, ext) = if s.drop >= 0.0 { (s.reach, s.reach, s.drop) } else { (s.reach, s.reach - s.drop, -s.drop) };
-        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {top}, 0)")))?)?;
-        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0 + ext)))?)
+        let (r, dx, dy) = (s.reach, s.drop.0, s.drop.1);
+        let (left, ext_x) = if dx >= 0.0 { (r, dx) } else { (r - dx, -dx) };
+        let (top, ext_y) = if dy >= 0.0 { (r, dy) } else { (r - dy, -dy) };
+        self.shadow.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {left}, g.py - g.h * g.ay - {top}, 0)")))?)?;
+        self.shadow.StartAnimation(h!("Size"), &self.expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0 + ext_x, r * 2.0 + ext_y)))?)
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -598,7 +606,7 @@ impl Glass {
             let line = c.CreateRoundedRectangleGeometry()?;
             line.SetOffset(Vector2 { X: 0.5, Y: 0.5 })?;
             line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0), Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0))"))?)?;
             let shape = c.CreateSpriteShapeWithGeometry(&line)?;
             shape.SetStrokeThickness(1.0)?;
             let rim_brush = c.CreateRadialGradientBrush()?;
@@ -682,7 +690,7 @@ impl Glass {
             let line = c.CreateRoundedRectangleGeometry()?;
             line.StartAnimation(h!("Offset"), &self.expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
             line.StartAnimation(h!("Size"), &self.expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
+            line.StartAnimation(h!("CornerRadius"), &self.expr(h!("Vector2(Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0), Max(Min(g.r, Min(g.w, g.h) / 2) - 0.5, 0))"))?)?;
             let shape = c.CreateSpriteShapeWithGeometry(&line)?;
             shape.SetStrokeThickness(1.25)?;
             let rim_brush = c.CreateLinearGradientBrush()?;
@@ -878,12 +886,16 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
-    /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
-    pub fn lift(&self, dy: f32, on: Option<Spring>) -> Result<()> {
-        if self.lifted.replace(dy) == dy {
-            return Ok(());
+    /// Rise towards the pointer by so many pixels; none to lie down again.
+    pub fn lift(&self, by: (f32, f32), on: Option<Spring>) -> Result<()> {
+        let was = self.lifted.replace(by);
+        if was.0 != by.0 {
+            go(&self.root, h!("Offset.X"), None, by.0, on, Duration::ZERO)?;
         }
-        go(&self.root, h!("Offset.Y"), None, dy, on, Duration::ZERO)
+        if was.1 != by.1 {
+            go(&self.root, h!("Offset.Y"), None, by.1, on, Duration::ZERO)?;
+        }
+        Ok(())
     }
     /// The point that stays while the glass grows, for expressions about it.
     pub(crate) fn rest(&self, v: &Visual) -> Result<()> {
@@ -1015,6 +1027,10 @@ pub fn put(o: &impl Interface, name: &HSTRING, v: f32) -> Result<()> {
 /// Send one number of something to a value: on a spring that starts from where it is, as fast as it
 /// moves, or from `from`; without a spring at once. It sets out `after` a while.
 pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    go_at(o, name, from, to, on, after, None)
+}
+/// The same with a speed of its own to set out with.
+pub fn go_at(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration, speed: Option<f32>) -> Result<()> {
     let o: CompositionObject = o.cast()?;
     let c = o.Compositor()?;
     // A spring without a way to go would not even start, and leave everything as it is.
@@ -1027,6 +1043,9 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
     a.SetFinalValue(&single(to)?)?;
     if let Some(f) = from {
         a.SetInitialValue(&single(f)?)?;
+    }
+    if let Some(v) = speed {
+        a.SetInitialVelocity(v)?;
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;
@@ -1093,15 +1112,17 @@ mod tests {
 
     #[test]
     fn shadow_pixels_is_strictly_zero_inside_glass_and_at_edges() {
-        for (reach, corner, drop, strength) in [(18.0f32, 24.0f32, 2.0f32, 0.76f32), (14.0, 20.0, 1.5, 0.64), (14.0, 11.0, 1.5, 0.68), (14.0, 20.0, -1.5, 0.64)] {
-            let abs_drop = drop.abs();
-            let lr = reach + corner;
-            let tb = reach + abs_drop + corner;
+        for (reach, corner, drop, strength) in
+            [(18.0f32, 24.0f32, (0.0f32, 2.0f32), 0.76f32), (14.0, 20.0, (0.0, 1.5), 0.64), (14.0, 11.0, (0.0, -1.5), 0.68), (14.0, 20.0, (1.5, 0.0), 0.64), (14.0, 20.0, (-1.5, 0.0), 0.64)]
+        {
+            let lr = reach + drop.0.abs() + corner;
+            let tb = reach + drop.1.abs() + corner;
             let w = (lr * 2.0).round() as u32 + 2;
             let h = (tb * 2.0).round() as u32 + 2;
             let px = shadow_pixels(w, h, reach, corner, drop, strength);
 
-            let (gx0, gx1, gy0, gy1) = if drop >= 0.0 { (reach, w as f32 - reach, reach, h as f32 - reach - drop) } else { (reach, w as f32 - reach, reach + abs_drop, h as f32 - reach) };
+            let (gx0, gx1) = if drop.0 >= 0.0 { (reach, w as f32 - reach - drop.0) } else { (reach - drop.0, w as f32 - reach) };
+            let (gy0, gy1) = if drop.1 >= 0.0 { (reach, h as f32 - reach - drop.1) } else { (reach - drop.1, h as f32 - reach) };
             for y in 0..h {
                 for x in 0..w {
                     let a = alpha_at(&px, w, x, y);
@@ -1114,12 +1135,19 @@ mod tests {
                     }
                 }
             }
-            let mid_x = w / 2;
-            let out_y = if drop >= 0.0 { (gy1 + 2.0) as u32 } else { (gy0 - 2.0) as u32 };
-            assert!(alpha_at(&px, w, mid_x, out_y) > 0, "expected positive shadow outside glass edge");
+            let (out_x, out_y) = if drop.1 > 0.0 {
+                (w / 2, (gy1 + 2.0) as u32)
+            } else if drop.1 < 0.0 {
+                (w / 2, (gy0 - 2.0) as u32)
+            } else if drop.0 > 0.0 {
+                ((gx1 + 2.0) as u32, h / 2)
+            } else {
+                ((gx0 - 2.0) as u32, h / 2)
+            };
+            assert!(alpha_at(&px, w, out_x, out_y) > 0, "expected positive shadow outside glass edge for drop={drop:?}");
 
             let softer = shadow_pixels(w, h, reach, corner, drop, strength * 0.4);
-            assert!(alpha_at(&softer, w, mid_x, out_y) < alpha_at(&px, w, mid_x, out_y));
+            assert!(alpha_at(&softer, w, out_x, out_y) < alpha_at(&px, w, out_x, out_y));
         }
     }
 

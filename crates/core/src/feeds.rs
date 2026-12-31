@@ -110,7 +110,8 @@ impl Weather {
         let now = (self.at.0, (self.at.1 / 60) as u8);
         match self.days.get(day) {
             Some(d) if d.date > now.0 => self.hours.iter().filter(|h| h.date == d.date && h.hour > 0 && h.hour % 3 == 0).collect(),
-            _ => self.hours.iter().filter(|h| (h.date, h.hour) >= now).step_by(2).take(7).collect(),
+            // Every second hour by the clock, also when one of those between is missing.
+            _ => self.hours.iter().filter(|h| (h.date, h.hour) >= now && h.hour % 2 == now.1 % 2).take(7).collect(),
         }
     }
     /// What the sun does next, and when: whether it rises.
@@ -141,7 +142,9 @@ pub fn weather(json: &str) -> Option<Weather> {
     let hour = |(i, t): (usize, &Value)| {
         let (date, m) = moment(t)?;
         let (sky, light) = (sky(h["weather_code"][i].as_i64()?), h["is_day"][i].as_i64() != Some(0));
-        Some(Hour { date, hour: (m / 60) as u8, temp: f(&h["temperature_2m"][i]), sky, rain: f(&h["precipitation_probability"][i]), light })
+        // Without a temperature it would show 0°, which looks like frost.
+        let temp = h["temperature_2m"][i].as_f64()? as f32;
+        Some(Hour { date, hour: (m / 60) as u8, temp, sky, rain: f(&h["precipitation_probability"][i]), light })
     };
     let day = |(i, t): (usize, &Value)| {
         let date = Date::parse(t.as_str()?)?;
@@ -193,12 +196,16 @@ pub fn calendar(typed: &str) -> Option<String> {
 /// `file:///…` links and paths in quotes copied from Explorer are accepted too.
 pub fn calendar_file(typed: &str) -> Option<String> {
     let raw = typed.trim().trim_matches('"');
-    let path = Path::new(raw.strip_prefix("file:///").unwrap_or(raw));
-    let ics = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ics"));
-    if !ics || !path.is_file() {
-        return None;
+    let there = |path: &str| {
+        let path = Path::new(path);
+        let ics = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ics"));
+        (ics && path.is_file()).then(|| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned())
+    };
+    match raw.strip_prefix("file:///") {
+        // A browser writes a space as `%20`. Who types the link may not, and names can have a `%` of their own.
+        Some(path) => there(&crate::toast::decode(path)).or_else(|| there(path)),
+        None => there(raw),
     }
-    Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned())
 }
 
 /// A username, @mention or pasted GitHub profile address.
@@ -287,6 +294,20 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
     #[test]
+    fn links_to_calendar_files_may_be_escaped() {
+        let dir = std::env::temp_dir().join(format!("smooth-calendar-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = |name: &str| format!("file:///{}/{name}", dir.to_str().unwrap().replace('\\', "/"));
+        for (name, written) in [("Đà Nẵng #100%.ics", "%C4%90%C3%A0%20N%E1%BA%B5ng%20%23100%25.ics"), ("Work #1.ics", "Work #1.ics"), ("100%.ics", "100%.ics"), ("a%20b.ics", "a%20b.ics")] {
+            std::fs::write(dir.join(name), "").unwrap();
+            assert_eq!(calendar_file(&link(written)).map(std::path::PathBuf::from), Some(dir.join(name)), "{written}");
+        }
+        // Where both are there, the link means what it says.
+        std::fs::write(dir.join("a b.ics"), "").unwrap();
+        assert_eq!(calendar_file(&link("a%20b.ics")).map(std::path::PathBuf::from), Some(dir.join("a b.ics")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
     fn picks_a_london() {
         let t = towns(
             r#"{"results":[{"name":"London","admin1":"England","country":"United Kingdom","latitude":51.5,"longitude":-0.1},{"name":"London","admin1":"Ontario","country":"Canada","latitude":42.9,"longitude":-81.2}]}"#,
@@ -321,13 +342,22 @@ mod tests {
         assert_eq!((w.sky, w.hours(0)[0].hour, w.days[0].sky, w.sun()), (Sky::Rain, 11, Sky::Storm, None));
         assert!(weather("{}").is_none());
     }
+    #[test]
+    fn an_hour_without_a_temperature_is_left_out() {
+        let data = r#"{"current":{"time":"2026-12-24T10:00","temperature_2m":0,"apparent_temperature":0,"wind_speed_10m":9,"relative_humidity_2m":80,"weather_code":61,"is_day":1},
+          "hourly":{"time":["2026-12-24T10:00","2026-12-24T11:00","2026-12-24T12:00","2026-12-24T13:00"],"temperature_2m":[0,null,6],"weather_code":[3,61,0,3],"precipitation_probability":[1,2,3,4]},
+          "daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[7],"weather_code":[95]}}"#;
+        let w = weather(data).unwrap();
+        assert_eq!(w.hours.iter().map(|h| (h.hour, h.temp, h.rain)).collect::<Vec<_>>(), [(10, 0.0, 1.0), (12, 6.0, 3.0)]);
+        assert_eq!(w.hours(0).iter().map(|h| h.hour).collect::<Vec<_>>(), [10, 12]);
+    }
     fn week() -> Weather {
         let days: Vec<Date> = (24..31).map(|d| Date::new(2026, 12, d)).collect();
         let hours: Vec<String> = days.iter().flat_map(|d| (0..24).map(move |h| format!("{}T{h:02}:00", d.key()))).collect();
         let sun = |t: &str| days.iter().map(|d| format!("{}T{t}", d.key())).collect::<Vec<_>>();
         let data = serde_json::json!({
             "current": {"time": "2026-12-24T11:15", "weather_code": 0, "temperature_2m": 0, "apparent_temperature": 0, "wind_speed_10m": 0, "relative_humidity_2m": 80},
-            "hourly": {"time": hours, "weather_code": vec![0; hours.len()], "is_day": (0..hours.len()).map(|h| (8..16).contains(&(h % 24)) as u8).collect::<Vec<_>>()},
+            "hourly": {"time": hours, "temperature_2m": vec![0; hours.len()], "weather_code": vec![0; hours.len()], "is_day": (0..hours.len()).map(|h| (8..16).contains(&(h % 24)) as u8).collect::<Vec<_>>()},
             "daily": {"time": days.iter().map(|d| d.key()).collect::<Vec<_>>(), "weather_code": vec![0; 7], "sunrise": sun("07:40"), "sunset": sun("15:29"), "uv_index_max": vec![0.4; 7]}
         });
         weather(&data.to_string()).unwrap()

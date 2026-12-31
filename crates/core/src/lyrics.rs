@@ -49,8 +49,9 @@ pub fn parse(lrc: &str) -> Vec<Line> {
 
 /// The title without what shops and video sites add to it.
 fn plain(title: &str) -> String {
-    const EXTRA: [&str; 14] = ["feat", "ft.", "official", "video", "vídeo", "clipe", "audio", "áudio", "lyric", "remaster", "visuali", "explicit", "4k", " hd"];
-    let extra = |s: &str| EXTRA.iter().any(|x| format!(" {}", s.to_lowercase()).contains(x));
+    const WORDS: [&str; 8] = ["feat", "featuring", "ft", "audio", "áudio", "explicit", "4k", "hd"];
+    const BEGINNINGS: [&str; 7] = ["official", "video", "vídeo", "clipe", "lyric", "remaster", "visuali"];
+    let extra = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| WORDS.contains(&w) || BEGINNINGS.iter().any(|b| w.starts_with(b)));
     let mut t = title.trim().to_string();
     while let Some(open) = t.char_indices().filter(|c| matches!(c.1, '(' | '[')).map(|c| c.0).find(|i| extra(t[*i..].split([')', ']']).next().unwrap_or(""))) {
         let end = t[open..].find([')', ']']).map_or(t.len(), |e| open + e + 1);
@@ -74,14 +75,11 @@ pub fn address(title: &str, artist: &str, duration: f64) -> Option<String> {
     if title.trim().is_empty() || artist.is_empty() || duration > 0.0 && !(40.0..1200.0).contains(&duration) {
         return None;
     }
-    let mut song = plain(title);
-    // Video sites put the artist in front.
-    if let Some((a, t)) = song.split_once(" - ") {
-        if a.to_lowercase() == artist.to_lowercase() {
-            song = t.to_string();
-        }
-    }
-    Some(format!("https://lrclib.net/api/search?track_name={}&artist_name={}", encode(&song), encode(artist)))
+    // Video sites put the artist in front, and some channels leave out the spaces of the name. This goes before
+    // anything else is cut away: "Video Games" behind it is the song.
+    let name = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+    let (artist, title) = title.split_once(" - ").filter(|(a, _)| name(a) == name(artist)).unwrap_or((artist, title));
+    Some(format!("https://lrclib.net/api/search?track_name={}&artist_name={}", encode(&plain(title)), encode(artist.trim())))
 }
 /// The recordings in an answer that say when each line is sung.
 pub fn songs(json: &str) -> Vec<Song> {
@@ -122,10 +120,16 @@ mod tests {
             ("Song - Live", "Song - Live"),
             ("Canção (Clipe Oficial", "Canção"),
             ("(Official Video)", "(Official Video)"),
+            ("Song (Defeated)", "Song (Defeated)"),
+            ("Song (Remastered 2009) [HD]", "Song"),
         ] {
             assert_eq!(plain(title), want);
         }
         assert_eq!(address("Band - A Song (Official Audio)", "Band - Topic", 200.0).unwrap(), "https://lrclib.net/api/search?track_name=A%20Song&artist_name=Band");
+        // The words that are cut away can also be a part of the song.
+        assert_eq!(address("A Band - Video Games (Official Video)", "A Band", 200.0).unwrap(), "https://lrclib.net/api/search?track_name=Video%20Games&artist_name=A%20Band");
+        // Such channels are written without spaces.
+        assert_eq!(address("A Band - Song", "ABandVEVO", 200.0).unwrap(), "https://lrclib.net/api/search?track_name=Song&artist_name=A%20Band");
         assert_eq!((address("Talk", "", 200.0), address("Talk", "Channel", 5000.0), address(" ", "x", 200.0)), (None, None, None));
     }
     #[test]

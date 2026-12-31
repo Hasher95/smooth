@@ -3,9 +3,34 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.1
+
+### Fixed
+
+- Notifications show in the pill at once again. In 0.7.0 they could come many seconds late, or only with the next one.
+- A click on a notification of Discord, and of many other programs made with Electron, leads to the chat it is about. Until
+  now it only brought their window to the front.
+
 ## 0.7.0
 
-Not released yet. This is what is in so far; more is on its way.
+Nearly all of this was proposed, sent in or reported by you: 773 pull requests and 563 issues were gone through for it. Most of what is new
+is off until you switch it on, so Smooth looks as before, and the settings have a search field to find it.
+
+### In short
+
+- The bar can stand upright at the left or the right edge, has a left and a right end next to its middle, and can be one strip of glass.
+- Smooth speaks 40 languages. Arabic and Persian are laid out from right to left.
+- The battery in percent, the batteries of Bluetooth devices, an island for the graphics card, and a compact form of everything that is
+  measured.
+- The pill can show the words of the song, a finished download, Caps Lock and a reminder before an event.
+- Start has folders, a list with letters, three sizes and three places to open. Win+X opens the tools of Windows.
+- Apps on the bar show badges and the progress of a copy, take files dropped on them, and can have an icon for every window.
+- Virtual desktops on the bar, touch everywhere, and more ways to use Alt+Tab.
+- Text from a picture, QR codes for links, and a clipboard list that is encrypted on the disk.
+- A calendar panel, a second calendar such as the lunar one, a stopwatch, and the weather hour by hour.
+- Settings can go into a file for another PC, there is a version for ARM, and Smooth calms down while Windows saves energy.
+- The taskbar of Windows should no longer flash on a second screen, and maximized windows follow when the bar moves.
+- It is still one file of 4 MB, and does next to nothing while nothing happens.
 
 ### New
 
@@ -146,6 +171,52 @@ Not released yet. This is what is in so far; more is on its way.
 - A button in the panels of memory, processor, graphics card, disks and network opens the Task Manager.
 - A recycle bin at the end of the apps: click to open it, drop files on it, empty it from its menu. (Settings → Apps and windows, off)
 - A page of the settings, or all of them, can be put back to how they were at first. What you pinned, hid or named stays.
+- AI limits can show the session and the week of each account together: one ring around the other, two numbers beside them (Settings → AI
+  limits, off by default).
+- On the bar, choose between one ring, a ring for each account, numbers, numbers with the symbol of the service, or its name. A right click
+  on the island changes it too.
+- Smooth can ask Claude Code and Codex themselves how much is left, so the numbers stay right without a terminal. It starts them hidden, for
+  a moment, now and then, and never touches your sign-in (off by default).
+- Several accounts of Claude Code each show their own limits, named after the folder they are kept in.
+- The spending limit of Claude Enterprise shows with the sum that is left.
+- Services you pay by use can show what is left in money, such as "$12.40 left". The answers of DeepSeek and OpenRouter to a question for
+  the balance work as they are; the key stays with your own script.
+- Limits that Orca keeps on this PC can be shown (off by default).
+- What `agy usage --json` of Antigravity prints can be saved to a file and shown. Smooth does not start it, because Google does not want
+  other programs to.
+- With many accounts, the panel can put those of one service together in short lines (off by default).
+- The pill can tell when a session of GitHub Copilot or OpenCode is done or has a question, and a click opens it. OpenChamber is included
+  (Settings → Notifications, off by default).
+- The bar can stand upright at the left or the right edge of the screen: Settings → Bar → Place on the screen. The islands stand below each
+  other there, at the top, in the middle or at the bottom, and no text is turned.
+- On an upright bar the pill is short. When it has something to tell, it lies down over the windows for a moment and moves nothing. Point at
+  music, a timer, the next event or an agent to read all of it.
+- Panels, menus and the previews of windows open beside an upright bar and come out of the island they belong to.
+- With more than one graphics card you can choose which one its island shows (Settings → Islands → Card to show). Automatic, the busiest
+  one, stays the default.
+- USB sticks, cards and external disks have a line in the quick settings while they are plugged in, to open or eject them. If Windows
+  refuses because something on them is still open, the pill says so.
+- An app whose icon blinks in the notification area turns amber on the bar, and the pill names it if it is to do so for windows that flash.
+  If the app has no window, a click opens it by that icon instead of starting it a second time.
+- For an app that only runs in the notification area, its menu on the bar offers *Open by its tray icon*, for when a click starts a second
+  one.
+- The hidden bar can come out when a program wants attention, and stay until you have looked (*Settings → Bar*, off at first).
+- A right click on a message, in the pill or in the home panel, keeps its app quiet from then on. If a window or an icon only flashed, that
+  alone can be ignored.
+- The files an app opened last are in its menu on the bar, also when the app leaves that to Windows, as Notepad does.
+- The weather can be that of where you are: Windows is asked once, and only to about a kilometre.
+- A tile in the quick settings for what a second screen shows, as with Win+P (off at first).
+- 22 more languages: Bahasa Indonesia, Català, Dansk, Eesti, Hrvatski, Latviešu, Lietuvių, Nederlands, Norsk bokmål, Română, Slovenčina,
+  Slovenščina, Srpski, Suomi, Svenska, Ελληνικά, Български, Қазақша, Українська, हिन्दी, বাংলা and ไทย. Appointments and timers are
+  understood in each of them.
+- Smooth speaks Arabic and Persian, which makes 40 languages. In both, everything is laid out from right to left: the bar, all panels, menus
+  and fields. Clocks, codes, pictures and the keys of the player stay as they are.
+- Numbers are written with the digits that Windows uses in your region.
+- Quick entries, timers and sums understand Arabic and Persian words, digits and signs.
+- A second calendar can stand below the days of the month: Persian, Islamic, Hebrew, or the lunar one of China, Vietnam or Korea (Settings →
+  General, off by default). Today is then also named beside the date and in the tip of the clock.
+- Months, days and dates can go by the Persian, Islamic or Hebrew calendar (Settings → General → Calendar). Your appointments keep their
+  dates.
 
 ### Better
 
@@ -199,7 +270,7 @@ Not released yet. This is what is in so far; more is on its way.
 - The search also finds the services of Windows, the Run window and "Show desktop".
 - What you pin to the Windows taskbar shows up on the bar at once.
 - In a menu, typing a letter goes to the next entry that begins with it.
-- The program file is smaller than that of 0.6, although there is a lot more in it.
+- The program file is as large as that of 0.6, although there is a lot more in it.
 - Text that looks like an access key or a private key is no longer remembered when you copy it. Can be switched off under Settings →
   Privacy.
 - The space key, or a click on the picture, shows a copied thing with all the room there is.
@@ -221,6 +292,29 @@ Not released yet. This is what is in so far; more is on its way.
   Windows keeps closed to others, such as the virus scanner, are counted now too.
 - The panel of the processor tells how long Windows has been running.
 - The GitHub panel shows what you did in the last 7 and the last 30 days.
+- A file with limits of your own is read again as soon as it changes, not only every few minutes.
+- A click on a notification goes where the program wants it to, such as to the conversation, and not only to its window. Programs that name
+  nobody to tell are brought forward as before.
+- In the springy style the bar lifts a little before it hides.
+- Start finds the pages of Windows with "windows" in front, too: "windows recovery", "windows update".
+- Settings are found with "ss" for "ß", and with accents typed separately.
+- Calendar files on this PC can be saved as Unicode text by an editor, and links to them may contain `%20`.
+- Keyboard layouts of two languages from the same region can be told apart by their label.
+- Keys set the way of PowerShell and cmd are recognised as secrets and not kept in the clipboard history.
+- The words of songs are found for titles like "Video Games" and for VEVO channels.
+- Updates are fetched only from the address of the release; no other program is asked for them any more.
+- A click on a notification can no longer open a search on another computer or a troubleshooter of Windows.
+- The clipboard list and every picture that is copied from now on are encrypted on the disk for your Windows account. What is there already is
+  kept, but an older version of Smooth would start with an empty list.
+- A picture dragged from a web page onto the pill is kept as a picture, not only as its address.
+- The README says what Smooth can see of keys, sound, the screen and the files of other programs.
+- Better words in Spanish, Italian, French, Russian, Czech, Japanese, Korean, Chinese and Vietnamese, closer to the ones Windows uses.
+- French sets a colon apart, writes "1er" for the first of a month and sizes in Ko, Mo and Go. Percent signs stand apart where a language
+  wants it.
+- More ways to say a timer are understood in Russian.
+- The menu of the languages shows all of them side by side.
+- Choices in the settings share their room by what their words need, so that fewer of them are cut.
+- The week begins with the day Windows begins it with in your region, and can also begin on Saturday. What you have chosen before stays.
 
 ### Fixed
 
@@ -234,6 +328,8 @@ Not released yet. This is what is in so far; more is on its way.
 - Two apps with the same launcher no longer share a button, and a pinned app no longer gets a second one when it is opened.
 - With a hidden bar at the top, the close button of a maximized window can be clicked again.
 - Maximized windows no longer end up below the bar after Explorer was restarted.
+- Windows that are maximized already always follow when Smooth starts or ends and when the bar moves to another edge. At times Windows left them
+  as they were: with a gap at the edge, or under the bar.
 - Panels and menus open where their island is going to be, not where it was a moment ago.
 - After a menu of the bar closes you can go on typing in the window you were in, and a click on an app brings its window back also when it was
   minimized a moment ago.
@@ -289,6 +385,31 @@ Not released yet. This is what is in so far; more is on its way.
 - On versions of Windows before 24H2 the load of the processor was a few percent below what the Task Manager shows.
 - A timer goes on after you sign out, restart Windows or Smooth ends in another way.
 - The words next to the pointer follow what they tell about, such as the speed in the tray icon of a VPN.
+- Pinned, hidden and sorted tray icons are known again after a restart, also those of programs that number their icon anew at every start.
+- Programs whose tray icon is missing are asked for it again when you open quick settings or the tray panel.
+- The bar no longer leaves and pops up again when a screenshot tool covers the screen.
+- The bar hides where Lossless Scaling fills the screen with a game.
+- Alt+Tab and clicks on the bar lead away from a small Store window that is kept on top, such as Calculator.
+- A maximised Windows Terminal leaves no gap at the edge any more.
+- A window stays with its app when its title fits two apps, as with the apps of Overwolf.
+- Uninstalling from Start removes programs that opened their installer instead.
+- The login code is taken, not the number of the order next to it.
+- "Tonight at 8:30" is in the evening, "Dentist wed at 3pm" is on Wednesday, and "à mon frère" is not on Monday.
+- The calculator no longer shows digits it cannot know, and very small results can be used in the next sum.
+- Extra dates of a calendar event keep their own length.
+- Hours without a forecast are left out instead of showing 0°.
+- Two Bluetooth devices of the same model no longer swap their batteries.
+- A typed timer has one button to start it, not two.
+- Comments inside a notification are no longer shown as its text.
+- The numbers of the AI limits have no gap behind them.
+- Maximised windows and the icons on the desktop no longer jump several times after the start, until the bar has the space it keeps free.
+- Volume keys together with Ctrl, Shift or Alt reach the programs that have them as a shortcut again.
+- The menu of a single window no longer offers what belongs to the app whose menu was open before.
+- Buttons and icons in a panel say their names again when the pointer rests on them.
+- Screen readers are told where things are after a list was scrolled.
+- Labels of the tiles in the quick settings lost their end in some languages, although there was room.
+- In several languages long descriptions in the settings were cut.
+- "This evening" is understood in every language: "Film heute Abend um 8:30" is no longer in the morning.
 
 ## 0.6.0
 

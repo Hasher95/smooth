@@ -6,6 +6,7 @@ pub mod glass;
 pub mod painter;
 pub mod parts;
 pub mod play;
+pub mod reading;
 pub mod thumbs;
 
 pub use gfx::{Gfx, Layer};

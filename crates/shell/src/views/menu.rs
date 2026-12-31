@@ -3,7 +3,7 @@ use crate::search;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{AtRest, Bar, Config, DateShows, Engine, PromptProvider, PromptStyle, PromptTarget};
+use smooth_core::config::{AtRest, Bar, Calendar, Config, DateShows, Detail, Engine, PromptProvider, PromptStyle, PromptTarget};
 use smooth_core::i18n::tr;
 use smooth_core::jumps;
 use smooth_core::removal::{self, Remove};
@@ -89,13 +89,19 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 if !group.title.is_empty() {
                     v.push(i(QUESTION, &group.title, Act::None));
                 }
-                v.extend(group.jumps.into_iter().map(|j| i(glyph, &j.label, Act::Jump(j.exe, j.args))));
+                let act = |j: &jumps::Jump| if j.exe.is_empty() { Act::Document(id.clone(), j.args.clone()) } else { Act::Jump(j.exe.clone(), j.args.clone()) };
+                v.extend(group.jumps.iter().map(|j| i(glyph, &j.label, act(j))));
                 v.push(None);
             }
             if open && !game {
                 v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
             } else if !open {
                 v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
+            }
+            if st.in_tray {
+                let (k, on) = (id.clone(), st.cfg.bar.by_tray.contains(id));
+                let act = Act::Set(std::rc::Rc::new(move |c: &mut Config| if on { c.bar.by_tray.retain(|x| *x != k) } else { c.bar.by_tray.push(k.clone()) }));
+                v.push(i(if on { g::CHECK } else { NONE }, tr("Open by its tray icon"), act));
             }
             if !game {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
@@ -218,6 +224,22 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             v.extend(smooth_core::i18n::locales().iter().map(|l| line(l.code, l.name())));
             v
         }
+        Menu::Calendar => {
+            let line = |of: Calendar| {
+                i(if st.cfg.general.calendar == of { g::CHECK } else { NONE }, super::settings::calendar_name(of), Act::Set(std::rc::Rc::new(move |c: &mut Config| c.general.calendar = of)))
+            };
+            Calendar::MAIN.map(line).into()
+        }
+        Menu::SecondCalendar => {
+            let line = |of: Calendar| {
+                i(
+                    if st.cfg.general.second_calendar == of { g::CHECK } else { NONE },
+                    super::settings::calendar_name(of),
+                    Act::Set(std::rc::Rc::new(move |c: &mut Config| c.general.second_calendar = of)),
+                )
+            };
+            Calendar::ALL.iter().filter(|of| **of != st.cfg.general.calendar).map(|of| line(*of)).collect()
+        }
         Menu::Fonts => {
             let now = st.cfg.look.font.as_str();
             let line = |font: &str, label: &str| {
@@ -306,6 +328,19 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             };
             std::iter::once(line("", tr("Automatic"))).chain(st.adapters.iter().map(|a| line(&a.id, &a.name))).collect()
         }
+        Menu::Card => {
+            let now = &st.cfg.bar.card;
+            let line = |to: &str, label: &str| {
+                let to = to.to_string();
+                i(if *now == to { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c| c.bar.card = to.clone())))
+            };
+            std::iter::once(line("", tr("Automatic"))).chain(st.cards().iter().map(|c| line(c, c))).collect()
+        }
+        Menu::Limits => {
+            let now = st.cfg.ai.detail;
+            let line = |(which, label): (Detail, &str)| i(if now == which { g::CHECK } else { NONE }, label, Act::Set(std::rc::Rc::new(move |c| c.ai.detail = which)));
+            super::settings::details().map(line).into()
+        }
         Menu::Power => {
             let mut v = vec![i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)), i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep))];
             if st.can_hibernate {
@@ -326,6 +361,13 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
             }
             rows
+        }
+        Menu::Sender(id, flash) => {
+            let mut v = vec![i(if st.cfg.alerts.muted.contains(id) { g::CHECK } else { g::MUTE }, &tr("Keep {} quiet").replace("{}", &st.app_name(id)), Act::Hush(id.clone(), false))];
+            if *flash {
+                v.push(i(g::HIDE, tr("Ignore when it flashes"), Act::Hush(id.clone(), true)));
+            }
+            v
         }
         Menu::PromptProvider => {
             let now = st.cfg.prompt.provider;
@@ -431,6 +473,13 @@ const SEEN: f32 = 10.5 * ROW;
 fn scrolls(m: &Menu) -> bool {
     *m == Menu::Fonts
 }
+/// The languages are read down one column after the other, so that all of them are seen at once.
+fn columns(m: &Menu) -> usize {
+    match m {
+        Menu::Language => 3,
+        _ => 1,
+    }
+}
 fn tall(i: &Option<Item>, row: f32) -> f32 {
     match i {
         None => GAP,
@@ -459,23 +508,29 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
         NOTE => sh.measure(&i.label, 12.0, 400, None).0 - 28.0,
         _ => sh.measure(&i.label, 13.0, 400, None).0,
     });
-    let w = w.fold(120.0, f32::max).min(if matches!(m, Menu::App(_)) { 400.0 } else { 320.0 });
-    let h = if scrolls(m) { height(&v, ROW).min(SEEN) } else { height(&v, row_height(ctx, &v)) };
-    (w.ceil() + 68.0, h + 14.0)
+    let cols = columns(m);
+    let w = w.fold(if cols > 1 { 0.0 } else { 120.0 }, f32::max).min(if matches!(m, Menu::App(_)) { 400.0 } else { 320.0 });
+    let first = &v[..v.len().div_ceil(cols)];
+    let h = if scrolls(m) { height(&v, ROW).min(SEEN) } else { height(first, row_height(ctx, first)) };
+    ((w.ceil() + 54.0) * cols as f32 + 14.0, h + 14.0)
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
     if *m == Menu::Letters {
         return letters(ui);
     }
-    let a = ui.p.area().inset(7.0, 7.0);
-    let items = items(ui.st, ui.ctx, m);
+    let mut a = ui.p.area().inset(7.0, 7.0);
+    let mut items = items(ui.st, ui.ctx, m);
     if scrolls(m) {
         ui.out.body = Some((a, height(&items, ROW)));
         return;
     }
-    let row = row_height(ui.ctx, &items);
-    rows(ui, a, items, row);
+    let (n, w) = (items.len().div_ceil(columns(m)), a.w / columns(m) as f32);
+    let row = row_height(ui.ctx, &items[..n]);
+    while !items.is_empty() {
+        let rest = items.split_off(n.min(items.len()));
+        rows(ui, a.cut_left(w), std::mem::replace(&mut items, rest), row);
+    }
 }
 /// The rows of a menu that scrolls.
 pub fn body(ui: &mut Ui, m: &Menu) {

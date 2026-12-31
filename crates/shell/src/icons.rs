@@ -1,6 +1,6 @@
 //! Where pictures come from. A key is an app id, a path, or one of these prefixes.
 use smooth_platform::image::Pixels;
-use smooth_platform::{apps, image, wins};
+use smooth_platform::{apps, image, vault, wins};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 /// Pixels of an app icon; depends on how fine the screens are.
@@ -20,11 +20,14 @@ pub const BIG: &str = "big:";
 
 /// Slow; runs on a worker thread. `window` is one of the app's, if it has any.
 pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
+    // Windows cannot look into the pictures that were copied.
+    let ours = |p, max| vault::ours(p).then(|| image::decode(&vault::read(p).ok()?, max).ok()).flatten();
     if let Some(p) = key.strip_prefix("preview:") {
-        return apps::preview(p, 256);
+        return ours(p, 256).or_else(|| apps::preview(p, 256));
     }
     if let Some(p) = key.strip_prefix(BIG) {
-        return image::load(p, crate::jobs::BIG).ok().or_else(|| apps::preview(p, 256));
+        let big = crate::jobs::BIG;
+        return ours(p, big).or_else(|| image::load(p, big).ok()).or_else(|| apps::preview(p, 256));
     }
     if let Some(p) = key.strip_prefix("wall:") {
         return image::load(p, 280).ok();

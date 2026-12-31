@@ -18,7 +18,7 @@ use smooth_core::rect;
 use smooth_core::secrets::looks_secret;
 use smooth_core::stash::{is_shot, Picture, Sort, Stash, StashKind};
 use smooth_platform::image::Pixels;
-use smooth_platform::{apps, clipboard, keys, util, wins};
+use smooth_platform::{apps, clipboard, keys, util, vault, wins};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -113,6 +113,17 @@ impl App {
             self.sketch = Some(id);
         } else if let Some(p) = c.small.filter(|_| shot) {
             self.offer(id, p);
+        }
+    }
+    /// Pictures were dropped on the bar. If none of them could be read, the text that came along is better than nothing.
+    pub fn brought(&mut self, all: Vec<Copied>, text: Option<String>) {
+        if all.is_empty() {
+            if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+                self.keep(StashKind::Text(t));
+            }
+        }
+        for c in all {
+            self.keep_as(c.kind, c.picture);
         }
     }
     /// A download is complete: offer it, to be opened or dragged away.
@@ -239,7 +250,7 @@ impl App {
         let row = if grid { clips::COLS } else { 1 };
         let last = n.saturating_sub(1);
         let on = self.st.clips.get(at).copied();
-        let to = match k {
+        let to = match self.ahead(k) {
             VK_UP if at >= row => at - row,
             // The last row may be a short one.
             VK_DOWN if at / row < last / row => (at + row).min(last),
@@ -291,8 +302,10 @@ impl App {
         let clip = match k {
             StashKind::Code { code, .. } => return clipboard::write_secret(self.link_host(), code),
             StashKind::Text(t) => Some(clipboard::Clip::Text(t.clone())),
-            StashKind::Files(f) => Some(f.iter().filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
-            StashKind::Image(p) => std::fs::read(p).ok().map(clipboard::Clip::Png),
+            StashKind::Files(f) => {
+                Some(f.iter().inspect(|f| vault::lend(f)).filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files)
+            }
+            StashKind::Image(p) => vault::read(p).ok().map(clipboard::Clip::Png),
         };
         match clip {
             Some(c) => clipboard::write(self.link_host(), &c),
@@ -453,6 +466,7 @@ impl App {
         self.close(false);
         self.drop_shot();
         util::thread("edit", move || {
+            vault::lend(&path);
             apps::draw_on(&path);
         });
     }

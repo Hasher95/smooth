@@ -5,7 +5,7 @@ use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::{Align, TextStyle};
-use smooth_core::i18n::{plural, tr};
+use smooth_core::i18n::{pair, plural, tr};
 use smooth_core::qr::Code;
 use smooth_core::stash::{Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
@@ -187,7 +187,8 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     } else if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
-    ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
+    let weight = if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 };
+    ui.p.verbatim(|| ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, weight, c.text));
     let sub = [ago(st, i.at), about(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     ui.text(&sub, rect(r.x, r.y + 28.0, r.w, 17.0), 11.5, 400, c.dim);
 }
@@ -210,7 +211,7 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;
     let mut line = line.inset(4.0, 0.0);
     ui.right(&when, line.cut_right(w), 11.0, 400, c.faint);
-    ui.text(&title(i), line, 11.5, 400, c.dim);
+    ui.p.verbatim(|| ui.text(&title(i), line, 11.5, 400, c.dim));
 }
 
 fn base(path: &str) -> &str {
@@ -239,7 +240,7 @@ pub fn title(i: &StashItem) -> String {
 /// A few words more.
 pub fn about(i: &StashItem) -> String {
     match &i.kind {
-        StashKind::Image(_) => i.picture.map_or(String::new(), |p| format!("{} × {}", p.w, p.h)),
+        StashKind::Image(_) => i.picture.map_or(String::new(), |p| smooth_core::i18n::together(format!("{} × {}", p.w, p.h))),
         StashKind::Code { from, .. } => tr("Code from {}").replace("{}", from),
         StashKind::Text(t) => match t.chars().filter(|c| !c.is_whitespace()).count() {
             n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters"),
@@ -316,7 +317,8 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     facts.retain(|f| !f.is_empty());
     ui.center(&facts.join(" · "), a.cut_bottom(18.0), 11.5, 400, c.dim);
     if !matches!(i.kind, StashKind::Text(_)) {
-        ui.center(&title(i), a.cut_bottom(22.0), 14.0, 600, c.text);
+        let line = a.cut_bottom(22.0);
+        ui.p.verbatim(|| ui.center(&title(i), line, 14.0, 600, c.text));
     }
     a.cut_bottom(8.0);
 
@@ -339,7 +341,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             Some(col) => {
                 ui.p.fill(a, 12.0, col);
                 let ink = if col.luminance() > 0.4 { smooth_core::color::Color::BLACK } else { smooth_core::color::Color::WHITE };
-                ui.center(t.trim(), a, 22.0, 600, ink);
+                ui.p.verbatim(|| ui.center(t.trim(), a, 22.0, 600, ink));
             }
             None if i.link().is_some() => {
                 let (t, w) = (t.trim(), a.w - 24.0);
@@ -365,13 +367,13 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             None if t.trim().chars().count() <= 90 && t.trim().lines().count() <= 3 => {
                 let (t, w, size) = (t.trim(), a.w - 24.0, if st.peek { 26.0 } else { 19.0 });
                 let h = ui.p.height(t, size, 400, w).min(a.h);
-                ui.p.text(t, a.center(w, h + 2.0), TextStyle { size, weight: 400, align: Align::Center, color: c.text, wrap: true });
+                ui.p.verbatim(|| ui.p.text(t, a.center(w, h + 2.0), TextStyle { size, weight: 400, align: Align::Center, color: c.text, wrap: true }));
             }
             None => {
                 let a = a.inset(3.0, 2.0);
                 let t: String = t.trim_matches(['\r', '\n']).replace('\t', "    ").chars().take(if st.peek { 5000 } else { 1600 }).collect();
                 ui.p.clip(a);
-                ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true });
+                ui.p.verbatim(|| ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true }));
                 ui.p.unclip();
             }
         },
@@ -383,7 +385,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 let mut r = a.cut_top(30.0);
                 ui.picture(&IconRef::File(f.clone()), r.cut_left(24.0).center(22.0, 22.0));
                 r.cut_left(9.0);
-                ui.text(base(f), r, 12.5, 400, c.text);
+                ui.p.verbatim(|| ui.text(base(f), r, 12.5, 400, c.text));
             }
         }
         _ => tile(ui, i, a.center(96.0, 96.0), 22.0),
@@ -401,7 +403,8 @@ fn squares(ui: &Ui, q: &Code, a: Rect) {
             let run = (x..q.size).take_while(|x| q.dark(*x, y)).count();
             if run > 0 {
                 // A little too large, so that no light comes through between two of them.
-                ui.p.fill(rect(a.x + (x + 4) as f32 * k, a.y + (y + 4) as f32 * k, run as f32 * k + 0.2, k + 0.2), 0.0, Color::BLACK);
+                let run = rect(a.x + (x + 4) as f32 * k, a.y + (y + 4) as f32 * k, run as f32 * k + 0.2, k + 0.2);
+                ui.p.fill(ui.fixed(run, a), 0.0, Color::BLACK);
             }
             x += run + 1;
         }
@@ -443,7 +446,7 @@ pub fn shot(ui: &mut Ui) {
         let r = a.center(w * k, h * k);
         ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
     }
-    let s = ui.spot(a, &format!("{}: {}", tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
+    let s = ui.spot(a, &pair(tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = Some(i.id);
     // Light over it would only dull the picture.

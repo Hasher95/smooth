@@ -6,15 +6,18 @@ use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
 use crate::win;
+use smooth_core::agents::Maker;
 use smooth_core::config::{Island, Several, Tool, Tools};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
+use smooth_core::layout::Seat;
 use smooth_core::removal::Remove;
 use smooth_core::start::{StartPins, Tile};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
-use smooth_core::{feeds, quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, desks, media, net, notify, power, stats, taskbar, tray, util, wallpaper, wins};
+use smooth_core::toast::Click;
+use smooth_core::{feeds, quickadd, rect, Rect};
+use smooth_platform::{apps, audio, clipboard, desks, media, net, notify, power, stats, taskbar, tray, util, vault, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 
@@ -30,6 +33,7 @@ pub struct At {
 
 /// Open an address, a file or a program, or what stands in for it. Takes a while, so call it on its own thread.
 pub fn launch(tools: &Tools, target: &str) {
+    vault::lend(target);
     if let Some((t, words)) = Tool::of(target, std::path::Path::new(target).is_dir()) {
         // One that is gone leaves the work to Windows again.
         if let Some(p) = tools.chosen(t).filter(|p| std::path::Path::new(p).is_file()) {
@@ -55,6 +59,7 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::EndProcess(_)
             | Act::EndProgram(_)
             | Act::Set(_)
+            | Act::Hush(..)
             | Act::Only(_)
             | Act::RestartExplorer
             | Act::Keyboard(_)
@@ -104,7 +109,7 @@ impl App {
         match a {
             Act::None | Act::Slide(_) => {}
             Act::Open(What::Menu(m)) => {
-                let mut x = at.x;
+                let mut point = (at.x, at.y);
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if let Slot::Bar(i) = at.slot {
                     if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i)) {
@@ -114,11 +119,11 @@ impl App {
                         self.close(false);
                         self.before = before;
                         if let Some((was, is)) = was.zip(self.screen(at.monitor).and_then(|s| s.resting_island(&self.st, i))) {
-                            x = crate::layout::follow_island(x, was, is);
+                            point = crate::layout::follow_island(self.st.cfg.bar.edge, point, was, is);
                         }
                     }
                 }
-                self.open_menu(What::Menu(m), at.monitor, x, at.y)
+                self.open_menu(What::Menu(m), at.monitor, point.0, point.1)
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -175,6 +180,7 @@ impl App {
                     util::run(&exe, &args, false);
                 });
             }
+            Act::Document(id, file) => self.open_files(id, vec![file]),
             Act::NewWindow(id) => self.launch(id, false),
             Act::Pin(id) => {
                 let mut v = self.st.pins().to_vec();
@@ -285,6 +291,27 @@ impl App {
                 self.close(false);
                 util::thread("empty bin", util::empty_recycle_bin);
             }
+            Act::Hush(id, flash) => {
+                if self.st.toast.as_ref().is_some_and(|t| self.st.sender(&t.note) == id) {
+                    self.st.toast = None;
+                    self.dirty |= topic::NOTES;
+                }
+                self.set(|c| {
+                    let list = if flash { &mut c.alerts.no_flash } else { &mut c.alerts.muted };
+                    if list.contains(&id) {
+                        list.retain(|x| *x != id);
+                    } else {
+                        list.push(id);
+                    }
+                });
+            }
+            Act::Eject(n) => {
+                if let Some(d) = self.st.drives.iter().find(|d| d.number == n && !self.st.ejecting.contains(&n)).cloned() {
+                    self.st.ejecting.push(n);
+                    self.dirty |= topic::POWER;
+                    jobs::eject(&self.link, d);
+                }
+            }
             Act::CloseWindow(h) => self.close_window(h),
 
             Act::Media(c) => {
@@ -382,7 +409,17 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
+                let session = self.st.agents.iter().flatten().find(|a| a.id == id && a.by != Maker::T3);
+                let shows = self.st.app_by(Maker::OpenCode).filter(|_| session.is_some_and(|a| a.by == Maker::OpenCode));
+                if let Some(app) = shows {
+                    self.act(Act::Url(smooth_platform::opencode::link(&app.name, &id)), at);
+                } else if let Some(a) = session {
+                    let (window, title) = (self.st.window(a).map(|w| w.hwnd), a.title.clone());
+                    match window {
+                        Some(h) => self.act(Act::Window(h), at),
+                        None => self.say(tr("Its window was not found"), &title),
+                    }
+                } else if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
                     self.act(Act::Url(link), at);
                 }
             }
@@ -393,7 +430,8 @@ impl App {
                 self.dismiss(id);
                 match note {
                     _ if home => self.open(What::Home, Some(at.monitor), None),
-                    Some(notify::Note { link: Some(l), .. }) => self.act(Act::Url(l), at),
+                    Some(notify::Note { click: Some(Click::Open(l)), .. }) => self.act(Act::Url(l), at),
+                    Some(notify::Note { click: Some(c @ Click::Tell(_)), aumid, app, .. }) if !aumid.is_empty() => self.hand_over(aumid, &app, c),
                     Some(n) if n.tray.as_ref().is_some_and(tray::balloon_clicked) => {
                         // Not every program listens. Then its window has to do.
                         let front = wins::foreground();
@@ -403,6 +441,7 @@ impl App {
                             self.later(Tick::Answer, 1000);
                         }
                     }
+                    Some(notify::Note { click: Some(c), aumid, app, .. }) if !aumid.is_empty() => self.hand_over(aumid, &app, c),
                     Some(n) if !n.aumid.is_empty() => self.show(&self.st.sender(&n)),
                     _ => {}
                 }
@@ -681,9 +720,12 @@ impl App {
                 self.close(false);
                 let tools = self.st.cfg.tools.clone();
                 // How to select a file is different in every program, so another one shows the folder.
-                util::thread("open", move || match std::path::Path::new(&p).parent().and_then(|d| d.to_str()) {
-                    Some(d) if tools.chosen(Tool::Files).is_some() => launch(&tools, d),
-                    _ => util::reveal(&p),
+                util::thread("open", move || {
+                    vault::lend(&p);
+                    match std::path::Path::new(&p).parent().and_then(|d| d.to_str()) {
+                        Some(d) if tools.chosen(Tool::Files).is_some() => launch(&tools, d),
+                        _ => util::reveal(&p),
+                    }
                 });
             }
             Act::Copy(t) => {
@@ -697,6 +739,7 @@ impl App {
                 self.set_field(None);
                 self.set(|c| c.weather.town = Some(t));
             }
+            Act::Here => jobs::here(&self.link),
             Act::Set(f) => self.set(|c| f(c)),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
@@ -730,7 +773,11 @@ impl App {
                     Err(e) => self.say(tr("That did not work"), e),
                 }
                 if done.is_ok() || to == Claude::Off {
-                    self.set(|c| c.ai.claude = to != Claude::Off);
+                    self.set(|c| {
+                        c.ai.claude = to != Claude::Off;
+                        // Off is off: nothing is started either.
+                        c.ai.ask_claude &= c.ai.claude;
+                    });
                 }
                 self.after(Tick::Limits, 0);
                 self.st.claude_ready = crate::install::claude_ready();
@@ -774,7 +821,12 @@ impl App {
     fn app(&mut self, id: &str, monitor: isize) {
         let w = self.windows_of(id, monitor);
         if w.is_empty() {
-            return self.launch(id.to_string(), false);
+            let own = self.st.cfg.bar.by_tray.iter().any(|x| x == id);
+            let icon = self.st.blinking.get(id).cloned().or_else(|| own.then(|| self.icon_behind(id)).flatten());
+            return match icon {
+                Some(i) if self.windows_behind(id).is_empty() => self.call_back(id, &i),
+                _ => self.launch(id.to_string(), false),
+            };
         }
         self.turn_to(id, &w);
     }
@@ -801,16 +853,57 @@ impl App {
             }
         }
     }
+    /// A click on a notification whose program finds the right place by itself, and comes to the front there.
+    fn hand_over(&mut self, aumid: String, app: &str, click: Click) {
+        let id = self.st.sender_of(&aumid, app);
+        let front = wins::foreground();
+        self.expect();
+        self.close(false);
+        // A window that stays where it is has to be brought. A program that is only starting would open two.
+        if !self.windows_behind(&id).is_empty() {
+            self.unanswered = Some((id.clone(), front));
+            self.later(Tick::Answer, 1000);
+        }
+        let link = self.link.clone();
+        util::thread("click", move || {
+            if !notify::clicked(&aumid, &click) {
+                link.send(crate::jobs::Msg::Unheard(id));
+            }
+        });
+    }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
     pub fn show(&mut self, id: &str) {
-        // On whatever screen it is.
-        let of = |mine: &dyn Fn(&str) -> bool| self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd).is_some_and(|o| mine(o))).map(|w| w.hwnd).collect::<Vec<_>>();
-        let mut all = of(&|o| o == id);
+        match self.st.blinking.get(id).cloned() {
+            Some(i) if self.windows_behind(id).is_empty() => self.call_back(id, &i),
+            _ => self.bring_any(id),
+        }
+    }
+    /// The window of it that comes first, or a new one.
+    pub fn bring_any(&mut self, id: &str) {
+        self.bring(id, smooth_core::tasks::to_show(&self.windows_behind(id), self.st.active));
+    }
+    /// Bring back a program that runs without a window: a click on its icon in the notification area. If nothing comes of
+    /// it, it is started like any other.
+    fn call_back(&mut self, id: &str, i: &tray::Icon) {
+        let front = wins::foreground();
+        self.expect();
+        self.close(false);
+        self.starts(id);
+        let (x, y) = self.pointer();
+        tray::click(i, tray::Click::Left, x, y, windows::Win32::Foundation::RECT { left: x, top: y, right: x + 1, bottom: y + 1 });
+        self.unanswered = Some((id.into(), front));
+        self.later(Tick::Answer, 1000);
+    }
+    /// The windows of whoever said something, on whatever screen they are.
+    pub fn windows_behind(&self, id: &str) -> Vec<isize> {
+        // A program that is not in the app list goes by its path, but its messages have the name it gives itself.
+        let of = |mine: &dyn Fn(&str) -> bool| self.st.wins.iter().filter(|w| mine(&w.aumid) || self.st.owner.get(&w.hwnd).is_some_and(|o| mine(o))).map(|w| w.hwnd).collect::<Vec<_>>();
+        let all = of(&|o| o == id);
         if all.is_empty() {
             // A browser does not say which of its profiles it was.
-            all = of(&|o| smooth_core::tasks::is_profile(o, id));
+            return of(&|o| smooth_core::tasks::is_profile(o, id));
         }
-        self.bring(id, smooth_core::tasks::to_show(&all, self.st.active));
+        all
     }
     fn bring(&mut self, id: &str, window: Option<isize>) {
         let Some(w) = window else {
@@ -875,7 +968,14 @@ impl App {
     fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
         // Keyboard users can have their pointer on an entirely different monitor.
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
-            let (x, y, place) = screen.on_desktop((at.x, at.y), at.from);
+            let mut point = (at.x, at.y);
+            if screen.edge.upright() && matches!(at.slot, Slot::Bar(_)) {
+                // Programs open their menus at that point, above or below it. This way it is beside the bar.
+                let s = Seat { off: crate::layout::strip(&self.st), ..screen.seat(rect(at.x, at.y, 0.0, 0.0)) };
+                let r = screen.edge.place((screen.ctx.w, screen.ctx.h), s);
+                point = (r.x, r.y);
+            }
+            let (x, y, place) = screen.on_desktop(point, at.from);
             // Some programs open their menu with the left button too.
             if c == tray::Click::Right || self.shown.panel.is_none() {
                 self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));

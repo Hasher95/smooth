@@ -8,7 +8,7 @@ import urllib.request
 
 REPO = "https://github.com/fursonek/smooth"
 PICTURE = "https://raw.githubusercontent.com/fursonek/smooth/main/docs/images/dark.jpg"
-SIGNS = {"New": "✨", "Better": "💫", "Fixed": "🔧"}
+SIGNS = {"In short": "⭐", "New": "✨", "Better": "💫", "Fixed": "🔧"}
 # More than this many points of one kind are a wall of text; the rest is behind a button.
 MOST = 8
 
@@ -44,8 +44,14 @@ def message(tag, notes):
         text(f"# 🎉 Smooth {version}\nAlready using it? The pill offers the new version by itself."),
     ]
     room = 3300
-    for heading, points in sections(notes):
-        some = points[:MOST]
+    all = sections(notes)
+    # A long list begins with the main things. Then those are enough here, and the rest is only counted.
+    short = [i for i, (heading, _) in enumerate(all) if heading == "In short"]
+    if short:
+        rest = [f"{len(points)} under “{heading}”" for heading, points in all[short[0] + 1:] if heading]
+        all = all[:short[0] + 1] + [["", ["-# Behind the button: " + ", ".join(rest) + "."]]] * bool(rest)
+    for heading, points in all:
+        some = points if heading == "In short" else points[:MOST]
         body = "\n".join(some)
         if heading:
             body = f"### {SIGNS.get(heading, '•')} {heading}\n{body}"

@@ -1,7 +1,7 @@
 //! Everything written outside the data folder: starting with Windows, the installed copy, and
 //! the connection to Claude Code. All of it belongs to the current user and can be undone.
 use crate::win::{call, Call};
-use smooth_core::i18n::tr;
+use smooth_core::i18n::{pair, tr};
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
 use smooth_platform::{apps, taskbar, util};
@@ -61,7 +61,6 @@ fn create_task(path: &Path) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
-
 pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     has_task() || (!off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e)))
@@ -229,6 +228,12 @@ const FLAG: &str = "--claude-statusline";
 fn claude_settings() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| folder("USERPROFILE", ".claude")).join("settings.json")
 }
+/// Whose limits a status line tells. Who has several accounts gives each a folder of its own; the usual one is where every program is sent.
+fn claude_account() -> String {
+    let usual = util::reg_text(HKEY_CURRENT_USER, "Environment", "CLAUDE_CONFIG_DIR").map_or_else(|| folder("USERPROFILE", ".claude"), PathBuf::from);
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).filter(|d| *d != usual);
+    dir.map_or(String::new(), |d| smooth_core::usage::claude_account(&d.to_string_lossy()))
+}
 /// How the settings of Claude Code were before Smooth first changed them.
 fn before_us(settings: &Path) -> PathBuf {
     settings.with_extension("json.before-smooth")
@@ -244,7 +249,7 @@ fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String>
         Ok(t) => match serde_json::from_str(t.trim_start_matches('\u{feff}')) {
             Ok(serde_json::Value::Object(m)) => Ok(m),
             // Better not to touch a file we do not understand.
-            _ => Err(format!("{}: {}", tr("This file cannot be read"), p.display())),
+            _ => Err(pair(tr("This file cannot be read"), p.display())),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(e.to_string()),
@@ -296,7 +301,9 @@ pub fn claude_setup() -> Result<(), String> {
 }
 /// Give the user their own status line back, and forget what Claude Code told.
 pub fn claude_undo() -> Result<(), String> {
-    let _ = std::fs::remove_file(crate::jobs::claude_file());
+    for (_, f) in smooth_core::store::claude_files(&util::data_dir()) {
+        let _ = std::fs::remove_file(f);
+    }
     let mut m = read_settings()?;
     if !line_of(&m).is_some_and(|c| c.contains(FLAG)) {
         return Ok(());
@@ -327,8 +334,9 @@ pub fn claude_line() {
     let mut json = String::new();
     let _ = std::io::stdin().read_to_string(&mut json);
     let plan = smooth_core::usage::claude(&json, util::now());
-    if plan.is_some() {
-        let _ = write_atomic(&crate::jobs::claude_file(), json.as_bytes());
+    let file = crate::jobs::claude_file(&claude_account());
+    if let Some(note) = smooth_core::usage::claude_note(&std::fs::read_to_string(&file).unwrap_or_default(), &json) {
+        let _ = write_atomic(&file, note.as_bytes());
     }
     if let Ok(line) = std::fs::read_to_string(earlier_line()) {
         let bash = (std::env::var_os("MSYSTEM").is_some() || std::env::var_os("SHELL").is_some()).then(git_bash).flatten();

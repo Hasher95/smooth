@@ -2,6 +2,7 @@
 pub mod bar;
 pub mod clips;
 pub mod home;
+pub mod marks;
 pub mod menu;
 pub mod note;
 pub mod quick;
@@ -182,7 +183,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                         String::new()
                     }
                 }
-            },
+            } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
@@ -234,10 +235,10 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
     t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
 }
 
-/// Corner radius of the glass.
-pub fn radius(st: &State, w: &What, h: f32) -> f32 {
-    let round = match w {
-        What::Island(_) => (h / 2.0).min(24.0),
+/// Corner radius of glass of that size.
+pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
+    let round = match what {
+        What::Island(_) => (w.min(h) / 2.0).min(24.0),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,

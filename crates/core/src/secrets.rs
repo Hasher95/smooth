@@ -65,16 +65,19 @@ fn key(w: &str) -> bool {
 
 /// What a program sends along to be let in.
 fn bearer(t: &str) -> bool {
-    let after = t.to_ascii_lowercase().find("bearer ").map(|i| &t[i + 7..]);
-    after.and_then(|t| t.split(|c: char| c.is_whitespace() || "\"'`".contains(c)).next()).is_some_and(|w| w.len() >= 20 && mixed(w, 1))
+    let word = |i: usize| t[i + 7..].split(|c: char| c.is_whitespace() || "\"'`".contains(c)).next().unwrap_or("");
+    // The first one may only be a word in the sentence before.
+    t.to_ascii_lowercase().match_indices("bearer ").any(|(i, _)| word(i).len() >= 20 && mixed(word(i), 1))
 }
 
-/// One line that gives a secret its value: `DB_PASSWORD=…`, `"apiKey": "…"`.
+/// One line that gives a secret its value: `DB_PASSWORD=…`, `"apiKey": "…"`, `$env:API_KEY = "…"`.
 fn given(t: &str) -> bool {
     if t.lines().count() != 1 {
         return false;
     }
-    let t = t.strip_prefix("export ").unwrap_or(t).trim_end_matches([',', ';']);
+    // What the shells put in front of the name.
+    let shell = ["export ", "set ", "$env:"].iter().find(|s| t.get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s)));
+    let t = t[shell.map_or(0, |s| s.len())..].trim_end_matches([',', ';']);
     let Some((name, value)) = t.split_once(['=', ':']) else { return false };
     let quotes = |c: char| c.is_whitespace() || "\"'`".contains(c);
     let (name, value) = (name.trim_matches(quotes), value.trim_matches(quotes));
@@ -113,6 +116,11 @@ mod tests {
             "DB_PASSWORD=hunter2hunter2".into(),
             "export CLIENT_SECRET='9f8e7d6c5b4a'".into(),
             "\"apiKey\": \"abcd1234efgh\",".into(),
+            "$env:API_KEY = \"abcd1234efgh\"".into(),
+            "$Env:DB_PASSWORD='hunter2hunter2'".into(),
+            "set API_KEY=abcd1234efgh".into(),
+            "set \"API_KEY=abcd1234efgh\"".into(),
+            format!("Send the bearer token along, as in\nAuthorization: Bearer {}", made("", 32)),
             "password: Summer2026!".into(),
             format!("-----BEGIN OPENSSH {} KEY-----\n{}\n", "PRIVATE", made("b3Bl", 100)),
         ] {
@@ -147,6 +155,9 @@ mod tests {
             "password: string;",
             "const password = await read(\"field1\");",
             "PASSWORD_RESET_DAYS=30",
+            "$env:API_KEY = $env:OTHER_KEY_2",
+            "set PATH=C:\\Tools2\\bin",
+            "Set the password: it is on the note from 2024",
             "next_page_token=abcd1234efgh",
             "a bearer of bad news from 1914-1918, he said",
             "-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJ\n-----END CERTIFICATE-----",

@@ -19,6 +19,8 @@ pub struct Layout {
 pub fn label(all: &mut [Layout]) {
     let base = |l: &Layout| l.language.to_uppercase();
     let region = |l: &Layout| if l.region == "GB" { "UK".to_string() } else { l.region.clone() };
+    // Only languages with several keyboards can claim a region as their label.
+    let repeated: Vec<_> = all.iter().filter(|l| all.iter().filter(|o| o.language == l.language).nth(1).is_some()).collect();
     let labels: Vec<String> = all
         .iter()
         .enumerate()
@@ -30,11 +32,11 @@ pub fn label(all: &mut [Layout]) {
             // `CA` is Canada, but next to Catalan it would be anybody's guess.
             let clear = |k: &usize| {
                 let r = region(&all[*k]);
-                !r.is_empty() && same.iter().filter(|s| region(&all[**s]) == r).count() == 1 && !all.iter().any(|o| base(o) == r && base(o) != base(l))
+                !r.is_empty() && repeated.iter().filter(|o| region(o) == r).count() == 1 && !all.iter().any(|o| base(o) == r && base(o) != base(l))
             };
             match same.iter().position(|k| *k == i) {
                 _ if same.iter().all(clear) => region(l),
-                Some(n) if n > 0 => format!("{}{}", base(l), ['²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'].get(n - 1).unwrap_or(&'⁺')),
+                Some(n) if n > 0 => base(l) + &(n + 1).to_string().bytes().map(|b| ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][(b - b'0') as usize]).collect::<String>(),
                 _ => base(l),
             }
         })
@@ -85,6 +87,18 @@ mod tests {
         assert_eq!(labels(&[("fr", "FR"), ("ca", "ES"), ("fr", "CA")]), ["FR", "CA", "FR²"], "not two languages under one name");
         assert_eq!(labels(&[("sr", ""), ("sr", "RS")]), ["SR", "SR²"]);
         assert_eq!(labels(&[("fil", "PH")]), ["FIL"]);
+    }
+    #[test]
+    fn languages_sharing_a_region_stay_distinct() {
+        assert_eq!(labels(&[("en", "US"), ("en", "CA"), ("fr", "FR"), ("fr", "CA")]), ["EN", "EN²", "FR", "FR²"]);
+        assert_eq!(labels(&[("fa", "IR"), ("en", "US")]), ["FA", "EN"]);
+        assert_eq!(labels(&[("fr", "CA"), ("en", "US"), ("en", "CA")]), ["FR", "US", "CA"]);
+        assert_eq!(labels(&[("en", "US"), ("en", "CA"), ("fr", "CA"), ("fr", "FR"), ("de", "DE"), ("de", "AT")]), ["EN", "EN²", "FR", "FR²", "DE", "AT"]);
+    }
+    #[test]
+    fn more_than_ten_keyboards_of_one_language_stay_distinct() {
+        let names = labels(&[("en", "US"); 11]);
+        assert_eq!(&names[8..], ["EN⁹", "EN¹⁰", "EN¹¹"]);
     }
     #[test]
     fn what_an_input_method_writes() {

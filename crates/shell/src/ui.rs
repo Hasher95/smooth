@@ -1,6 +1,7 @@
 //! The controls. A view is a function that draws itself and says what can be clicked;
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
+use smooth_compose::reading::starts_rtl;
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
 use smooth_core::{rect, Rect};
@@ -57,6 +58,7 @@ pub mod g {
     pub const CPU: char = '\u{E950}';
     pub const MEMORY: char = '\u{EEA0}';
     pub const DISK: char = '\u{EDA2}';
+    pub const USB: char = '\u{E88E}';
     pub const NETWORK: char = '\u{E968}';
     pub const HOTSPOT: char = '\u{E88A}';
     pub const VPN: char = '\u{E705}';
@@ -251,6 +253,20 @@ pub struct Out {
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
 }
+impl Out {
+    /// The same on a page of width `w` that is laid out from right to left.
+    fn mirror(&mut self, w: f32) {
+        let flip = |r: &mut Rect| *r = r.mirror(w);
+        self.spots.iter_mut().for_each(|s| flip(&mut s.r));
+        self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
+        self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
+        self.edits.iter_mut().for_each(|e| flip(&mut e.1));
+        self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
+        self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
+        self.wave.iter_mut().for_each(|w| flip(&mut w.0));
+        self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
+    }
+}
 
 pub struct Ui<'a, 'p> {
     pub p: &'a mut Painter<'p>,
@@ -279,7 +295,26 @@ pub enum Kind {
 
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
+        p.mirror(st.rtl);
         Ui { p, st, c: st.pal, out: Out::default(), ctx }
+    }
+    /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
+    /// read; whoever paints afterwards means the real ones too.
+    pub fn done(self) -> Out {
+        let mut out = self.out;
+        if self.p.mirrored() {
+            out.mirror(self.p.size.0);
+            self.p.mirror(false);
+        }
+        out
+    }
+    /// A place inside of `all` that is the same in every language: the digits of a code, the keys of a player.
+    pub fn fixed(&self, r: Rect, all: Rect) -> Rect {
+        if self.p.mirrored() {
+            rect(all.x + all.right() - r.right(), r.y, r.w, r.h)
+        } else {
+            r
+        }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -313,7 +348,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             None => self.p.fill(r, radius, self.c.accent.alpha(strength)),
         }
     }
-    /// The same in the colour of a song, fading to the right.
+    /// The same in the colour of a song, fading towards the end of the line.
     pub fn wash(&self, r: Rect, radius: f32, tint: Color, to: f32) {
         match self.c.edge {
             Some(_) => self.plate(r, radius, self.c.card),
@@ -404,8 +439,16 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
         self.plate(r, 12.0, self.c.well);
         let (back, ink) = if self.c.edge.is_some() { (self.c.accent, self.c.on_accent) } else { (self.c.raised, self.c.text) };
-        let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
-        for ((label, on, act), cell) in items.iter().zip(cells) {
+        // Equal parts, unless one of the texts needs more. Then the others give of what they have to spare.
+        let mut left = r.inset(3.0, 3.0);
+        let need: Vec<f32> = items.iter().map(|i| self.p.measure(&i.0, 12.5, 600) + 10.0).collect();
+        let n = items.len() as f32;
+        let even = (left.w - 3.0 * (n - 1.0)) / n;
+        let spare = even - need.iter().sum::<f32>() / n;
+        let fair = spare < 0.0 || need.iter().all(|w| *w <= even);
+        for ((label, on, act), need) in items.iter().zip(need) {
+            let cell = left.cut_left(if fair { even } else { need + spare });
+            left.cut_left(3.0);
             if *on {
                 self.p.fill(cell, 9.5, back);
             }
@@ -451,34 +494,36 @@ impl<'a, 'p> Ui<'a, 'p> {
             std::borrow::Cow::Borrowed(t.text.as_str())
         };
         // Keep the folder title centred during edits, including selection and IME text.
+        let (sh, rtl) = (self.p.shared(), starts_rtl(&shown));
+        let wide = sh.typed(&shown, size, 400, rtl);
         if f == Field::FolderName {
-            let label = if shown.is_empty() { placeholder } else { &shown };
-            let pad = ((a.w - self.p.measure(label, size, 400)) / 2.0).max(0.0);
+            let pad = ((a.w - if shown.is_empty() { self.p.measure(placeholder, size, 400) } else { wide }) / 2.0).max(0.0);
             a.cut_left(pad);
         }
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| self.p.shared().x_at(&shown, size, 400, at);
-        let caret = x(if on { t.display_caret() } else { t.caret });
-        let preedit = on.then(|| t.preedit_range()).flatten().map(|(l, r)| (x(l), x(r)));
-        let marked = if preedit.is_some() {
-            None
-        } else {
-            let m = t.selection();
-            (m.0 != m.1).then(|| (x(m.0), x(m.1)))
+        // From where the text begins in the field, which is its right edge in a mirrored layout.
+        let mirrored = self.p.mirrored();
+        let left = sh.caret_at(&shown, size, 400, if on { t.display_caret() } else { t.caret }, rtl);
+        let caret = if mirrored { wide - left } else { left };
+        let pieces = |range| {
+            let all = sh.pieces(&shown, size, 400, range, rtl).into_iter();
+            all.map(|(l, r)| if mirrored { (wide - r, wide - l) } else { (l, r) }).collect::<Vec<_>>()
         };
+        let preedit = on.then(|| t.preedit_range()).flatten();
+        let marked = if on && preedit.is_none() { pieces(t.selection()) } else { vec![] };
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
-        if let Some((l, r)) = marked.filter(|_| on) {
+        for (l, r) in marked {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
         }
         if !shown.is_empty() {
-            self.p.edit_text(&shown, a, shift, size, 400, self.c.text);
+            self.p.typed(&shown, rect(a.x - shift, a.y, wide, a.h), size, 400, self.c.text, rtl);
         }
-        if let Some((l, r)) = preedit {
+        for (l, r) in preedit.map(pieces).unwrap_or_default() {
             let y = a.cy() + size * 0.65;
             self.p.fill(rect(a.x + l - shift, y, (r - l).max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
         }
@@ -562,14 +607,14 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
-        // Four drops around a point, or four squares.
+        // Four drops around a point, or four squares; the same in every language.
         Drawn::Mark | Drawn::Squares => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let s = r.h * 0.285;
                 let q = rect(r.cx() + if dx < 0.0 { -s - 1.0 } else { 1.0 }, r.cy() + if dy < 0.0 { -s - 1.0 } else { 1.0 }, s, s);
                 let (round, colour) = match d {
                     Drawn::Squares => (0.0, c.text),
-                    _ => (s * 0.38, if dx * dy > 0.0 { c.accent } else { c.accent.mix(c.text, 0.55) }),
+                    _ => (s * 0.38, if (dx * dy > 0.0) != p.mirrored() { c.accent } else { c.accent.mix(c.text, 0.55) }),
                 };
                 p.fill(q, round, colour);
             }
@@ -613,6 +658,12 @@ pub mod tests {
     }
     impl Easel {
         pub fn new() -> Self {
+            // Every test has a thread of its own. When the last one that draws ends, Windows unloads the compositor, although some of its
+            // own threads are still in it, and a test that takes longer dies with them. Somebody using COM all the time keeps it.
+            static STAYS: std::sync::Once = std::sync::Once::new();
+            STAYS.call_once(|| {
+                let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+            });
             // The compositor wants a queue on its thread.
             let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
             let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
@@ -624,7 +675,7 @@ pub mod tests {
                 p.inner(rect(0.0, 0.0, w, h), |p| {
                     let mut ui = Ui::new(p, st, ctx);
                     view(&mut ui);
-                    out = ui.out;
+                    out = ui.done();
                 })
             };
             self.gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, paint).unwrap();
@@ -656,5 +707,60 @@ pub mod tests {
         // An input method is not done with the word.
         st.drafts.get_mut(&Field::Agenda).unwrap().preedit = Some(Preedit { text: "に".into(), cursor: 1 });
         assert_eq!(adds(&st, g::ADD), [false, false]);
+    }
+    #[test]
+    fn from_right_to_left_all_is_where_it_is_seen() {
+        let easel = Easel::new();
+        let mut st = state();
+        let all = rect(0.0, 0.0, 300.0, 40.0);
+        let view = |ui: &mut Ui| {
+            let mut a = all;
+            ui.spot(a.cut_left(50.0), "first", 8.0, Act::Focus);
+            let song = a.cut_right(100.0);
+            ui.spot(ui.fixed(rect(song.x, 0.0, 10.0, 40.0), song), "begins", 0.0, Act::Focus);
+            ui.out.body = Some((a, 80.0));
+        };
+        let places = |st: &State| {
+            let out = easel.draw(st, screen(1080.0), (300.0, 40.0), view);
+            (out.spots[0].r.x, out.spots[1].r.x, out.body.unwrap().0.x)
+        };
+        assert_eq!(places(&st), (0.0, 200.0, 50.0));
+        st.rtl = true;
+        assert_eq!(places(&st), (250.0, 0.0, 100.0), "a song still begins on the left of its place");
+    }
+    #[test]
+    fn the_caret_goes_the_way_the_text_is_read() {
+        let easel = Easel::new();
+        let mut st = state();
+        st.field = Some(Field::Agenda);
+        let mut caret = |rtl: bool, text: &str, at: usize| {
+            let mut t = TextBox::new(text);
+            t.place(at, false);
+            st.rtl = rtl;
+            st.drafts.insert(Field::Agenda, t);
+            easel.draw(&st, screen(1080.0), (300.0, 40.0), |ui| ui.edit(rect(0.0, 0.0, 300.0, 40.0), Field::Agenda, "", 13.0)).caret.unwrap()
+        };
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} is not {b}");
+        for (text, rtl) in [("lunch 13:00", false), ("غداء 13:00", true)] {
+            let (n, wide) = (text.chars().count(), sh.typed(text, 13.0, 400, rtl));
+            // The first letter is on one side, the end on the other.
+            let ends = if rtl { [wide, 0.0] } else { [0.0, wide] };
+            near(caret(false, text, 0).x, ends[0]);
+            near(caret(false, text, n).x, ends[1]);
+            // In a mirrored layout the text stands at the right edge, but is itself what it was.
+            near(caret(true, text, 0).right(), 300.0 - wide + ends[0]);
+            near(caret(true, text, n).right(), 300.0 - wide + ends[1]);
+        }
+        // A click puts it back where it stood.
+        for (text, rtl) in [("lunch 13:00", false), ("سلام بر همه", true), ("مرحبا", true)] {
+            for i in 0..=text.chars().count() {
+                assert_eq!(sh.char_at(text, 13.0, 400, sh.caret_at(text, 13.0, 400, i, rtl), rtl), i, "{text}");
+            }
+            assert_eq!(sh.pieces(text, 13.0, 400, (0, 3), rtl).len(), 1);
+        }
+        // A name in Latin letters is marked in a piece of its own.
+        assert!(sh.pieces("هذا Smooth هنا", 13.0, 400, (2, 6), true).len() > 1);
+        assert_eq!(sh.pieces("Smooth", 13.0, 400, (2, 2), false), []);
     }
 }

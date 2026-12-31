@@ -18,6 +18,8 @@ pub enum Under {
     Slider,
     /// The bar: its icons and islands do too, but there is nothing to scroll.
     Bar,
+    /// An upright bar, where they follow it up and down.
+    Column,
     Page,
     /// A list that was still on its way. The finger stops it and presses nothing.
     Moving,
@@ -90,7 +92,7 @@ impl Finger {
                 // The list starts to move from here, without a jump.
                 (self.y, self.at) = (y, now);
                 self.doing = match (self.under, dx.abs() > dy.abs()) {
-                    (Under::Slider | Under::Bar, true) => Doing::Dragging,
+                    (Under::Slider | Under::Bar, true) | (Under::Column, false) => Doing::Dragging,
                     (Under::Slider | Under::Page | Under::Moving, false) => Doing::Scrolling,
                     _ => Doing::Spent,
                 };
@@ -150,6 +152,16 @@ mod tests {
             assert_eq!(f.moved((14.0, 80.0), ms(t, 20)), Step::Follow);
             assert_eq!(f.lift(ms(t, 30)), Lift::Drop);
         }
+    }
+
+    #[test]
+    fn an_upright_bar_is_dragged_up_and_down() {
+        let t = Instant::now();
+        let mut f = Finger::down(Under::Column, (0.0, 0.0), t);
+        assert_eq!(f.moved((3.0, -14.0), ms(t, 10)), Step::Take);
+        let mut f = Finger::down(Under::Column, (0.0, 0.0), t);
+        assert_eq!(f.moved((40.0, 3.0), ms(t, 10)), Step::Nothing);
+        assert_eq!(f.lift(ms(t, 20)), Lift::Nothing);
     }
 
     #[test]

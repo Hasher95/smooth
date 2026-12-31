@@ -1,6 +1,6 @@
 //! The numbers of apps from the Store. They do not talk to the taskbar about them: Windows keeps them in the list of its
 //! notifications.
-use crate::notify::{database, stamp, watch, Cmd, EPOCH, SECOND, TURN};
+use crate::notify::{database, stamp, Cmd, EPOCH, SECOND, TURN};
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::looks::Looks;
@@ -8,7 +8,6 @@ use smooth_core::toast::badge;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
 
 /// What to write on the badge of an app, by its id in small letters. Empty for a sign that only wants to be noticed.
 pub type Numbers = HashMap<String, String>;
@@ -26,15 +25,14 @@ fn read(db: &Db, now: i64) -> Option<Numbers> {
     Some(out)
 }
 
-/// Goes on until it is told to stop. Nothing happens until something is written to that list.
+/// Goes on until it is told to stop. The list is only read when something was written to it.
 pub fn start(post: Post<Numbers>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let _ = tx.send(Cmd::Look);
-    watch(tx.clone());
     crate::util::thread("badges", move || {
         let (mut last, mut looks) = (Numbers::new(), Looks::default());
         loop {
-            match rx.recv_timeout(if looks.quiet() { Duration::MAX } else { TURN }) {
+            match rx.recv_timeout(TURN) {
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 _ => {}
             }

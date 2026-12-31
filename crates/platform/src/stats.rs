@@ -32,7 +32,7 @@ impl Disk {
     /// As Explorer calls it.
     pub fn name(&self) -> String {
         let label = if self.label.is_empty() { smooth_core::i18n::tr("Disk") } else { &self.label };
-        format!("{label} ({}:)", self.letter)
+        format!("{label} {}", smooth_core::i18n::together(format!("({}:)", self.letter)))
     }
 }
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -60,6 +60,8 @@ pub struct Ask {
     /// Which network adapter; empty for the one that leads to the internet.
     pub adapter: String,
     pub gpu: bool,
+    /// The name of a graphics card; empty for the busiest.
+    pub card: String,
     pub celsius: bool,
     /// The programs that take the most of something, and which processes have a window.
     pub top: Option<(By, HashSet<u32>)>,
@@ -77,7 +79,7 @@ pub struct Sampler {
     answer: Vec<u64>,
     process_total: u64,
     top_at: Option<Instant>,
-    cards: Option<Cards>,
+    cards: Cards,
     utility: Option<Utility>,
 }
 
@@ -140,16 +142,19 @@ impl Sampler {
         } else {
             self.drives.clear();
         }
-        if !ask.gpu {
-            self.cards = None;
-        }
-        let gpus = if ask.gpu { self.cards.get_or_insert_default().sample(ask.celsius) } else { vec![] };
+        let gpus = if ask.gpu {
+            self.cards.sample(ask.celsius, &ask.card)
+        } else {
+            self.cards.rest();
+            vec![]
+        };
         let uptime = unsafe { GetTickCount64() } as i64 / 1000;
         Stats { cpu, uptime, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, adapter, gpus }
     }
     /// Nobody looks any more: let go of what is held open.
     pub fn rest(&mut self) {
-        (self.cards, self.utility) = (None, None);
+        self.cards.rest();
+        self.utility = None;
         self.clear_top();
     }
 
@@ -195,7 +200,7 @@ impl Sampler {
         self.per_process = seen;
         self.process_total = total;
         self.top_at = Some(now);
-        let gpu = |all: &[Instance]| self.cards.as_ref().map_or(0.0, |c| c.program(&all.iter().map(|i| i.pid).collect::<Vec<_>>()));
+        let gpu = |all: &[Instance]| self.cards.program(&all.iter().map(|i| i.pid).collect::<Vec<_>>());
         smooth_core::stats::top(&samples, windows, n, by, gpu)
     }
     /// All of them at once, also those that cannot be opened: a third of them on a normal computer.
@@ -303,42 +308,51 @@ fn busy(was: (i64, i64), now: (i64, i64)) -> f32 {
     (1.0 - idle as f64 / time as f64).clamp(0.0, 1.0) as f32
 }
 /// Ask a drive something that needs no rights and does not wake it up.
-fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
+pub(crate) fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
+    ask_with::<(), T>(path, code, None)
+}
+pub(crate) fn ask_with<Q, T: Default>(path: &str, code: u32, question: Option<&Q>) -> Option<T> {
     unsafe {
         let h = CreateFileW(&HSTRING::from(path), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
         let (mut out, mut n) = (T::default(), 0u32);
-        let done = DeviceIoControl(h, code, None, 0, Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
+        let done =
+            DeviceIoControl(h, code, question.map(|q| q as *const Q as _), question.map_or(0, |_| size_of::<Q>() as u32), Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
         let _ = CloseHandle(h);
         done.ok().map(|_| out)
     }
 }
 /// The number of the drive a letter is on. A volume over several drives has none.
-fn drive(letter: char) -> Option<u32> {
+pub(crate) fn drive(letter: char) -> Option<u32> {
     ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
 }
 fn drive_times(n: u32) -> Option<(i64, i64)> {
     ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
 }
 
-/// The letters of the disks that are built in, or behave like it.
-pub(crate) fn fixed() -> Vec<char> {
-    const FIXED: u32 = 3;
+/// What Windows calls a disk that stays where it is.
+pub(crate) const FIXED: u32 = 3;
+/// All letters in use, and what Windows takes each for.
+pub(crate) fn letters() -> Vec<(char, u32)> {
     let mask = unsafe { GetLogicalDrives() };
     let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
-    letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
+    letters.map(|l| (l, unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) })).collect()
+}
+/// The letters of the disks that are built in, or behave like it.
+pub(crate) fn fixed() -> Vec<char> {
+    letters().into_iter().filter(|l| l.1 == FIXED).map(|l| l.0).collect()
 }
 pub fn disks() -> Vec<Disk> {
-    fixed()
-        .into_iter()
-        .filter_map(|letter| unsafe {
-            let root = HSTRING::from(format!("{letter}:\\"));
-            let (mut free, mut total) = (0u64, 0u64);
-            GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
-            let mut b = [0u16; 64];
-            let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
-        })
-        .collect()
+    fixed().into_iter().filter_map(disk).collect()
+}
+pub(crate) fn disk(letter: char) -> Option<Disk> {
+    unsafe {
+        let root = HSTRING::from(format!("{letter}:\\"));
+        let (mut free, mut total) = (0u64, 0u64);
+        GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
+        let mut b = [0u16; 64];
+        let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
+        (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +382,8 @@ mod tests {
     fn this_process_is_found_with_what_it_uses() {
         let mut s = Sampler::default();
         s.top(1, By::Cpu, &HashSet::new());
+        // Windows counts in steps of up to 16 ms, so over a shorter time the sum would say anything.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         let me = std::process::id();
         let all = s.top(usize::MAX, By::Memory, &[me].into());
         let own = all.iter().find(|p| p.all.iter().any(|i| i.pid == me)).unwrap();

@@ -121,7 +121,7 @@ mod tests {
             p.inner(rect(0.0, 0.0, w, h), |p| {
                 let mut ui = Ui::new(p, st, ctx);
                 draw(&mut ui);
-                out = ui.out;
+                out = ui.done();
             })
         })
         .unwrap();

@@ -69,19 +69,37 @@ pub fn kind(class: Option<(u16, u16)>, appearance: Option<u16>) -> DeviceKind {
 /// whether each is there right now.
 pub fn devices(paired: Vec<Paired>, levels: &[Level], sound: &[(u128, bool)]) -> Vec<Bluetooth> {
     let mut all: Vec<(Bluetooth, Vec<Paired>)> = vec![];
+    let join = |d: &mut Bluetooth, ways: &mut Vec<Paired>, p: Paired| {
+        d.connected |= p.connected;
+        if d.kind == DeviceKind::Other {
+            d.kind = p.kind;
+        }
+        ways.push(p);
+    };
     for p in paired.into_iter().filter(|p| !p.name.is_empty()) {
-        // Two of the same name are one device only if each is of the other sort. Otherwise somebody has two of a model.
-        let same = |o: &Paired| p.container != 0 && o.container == p.container || o.name == p.name && o.low_energy != p.low_energy;
+        // By their number first, so that a name does not take what belongs to another device of the model.
+        let same = |o: &Paired| p.container != 0 && o.container == p.container;
         match all.iter_mut().find(|(_, ways)| ways.iter().any(same) && !ways.iter().any(|o| o.low_energy == p.low_energy)) {
-            Some((d, ways)) => {
-                d.connected |= p.connected;
-                if d.kind == DeviceKind::Other {
-                    d.kind = p.kind;
-                }
-                ways.push(p);
-            }
+            Some((d, ways)) => join(d, ways, p),
             None => all.push((Bluetooth { name: p.name.clone(), connected: p.connected, kind: p.kind, ..Default::default() }, vec![p])),
         }
+    }
+    // Some have two numbers or none. Then two of the same name are one device if each is of the other sort and there is no
+    // third. Otherwise somebody has two of a model.
+    let mut i = 0;
+    while i < all.len() {
+        if all[i].1.len() == 1 {
+            let p = &all[i].1[0];
+            let mut same = all.iter().enumerate().filter(|(j, (_, ways))| *j != i && ways.len() == 1 && ways[0].name == p.name);
+            if let Some((j, (_, ways))) = same.next() {
+                if j > i && ways[0].low_energy != p.low_energy && same.next().is_none() {
+                    let (_, mut ways) = all.remove(j);
+                    let (d, own) = &mut all[i];
+                    join(d, own, ways.pop().unwrap());
+                }
+            }
+        }
+        i += 1;
     }
     for (d, ways) in &mut all {
         let numbers = || ways.iter().map(|p| p.container).filter(|n| *n != 0);
@@ -94,13 +112,17 @@ pub fn devices(paired: Vec<Paired>, levels: &[Level], sound: &[(u128, bool)]) ->
         }
     }
     for l in levels.iter().filter(|l| l.percent <= 100) {
-        let here = |(d, ways): &(Bluetooth, Vec<Paired>)| d.connected && ways.iter().any(|p| l.container != 0 && p.container == l.container);
-        // Some are only known by a name that begins like that of the device.
+        let here = |(_, ways): &(Bluetooth, Vec<Paired>)| ways.iter().any(|p| l.container != 0 && p.container == l.container);
+        // Some are only known by a name that begins like that of the device. Where it fits two as well, it is nobody's.
+        // One that belongs to a device which is away is not that of its twin.
         let at = all.iter().position(here).or_else(|| {
-            let like = all.iter().enumerate().filter(|(_, (d, _))| d.connected && d.battery.is_none() && l.name.starts_with(&d.name));
-            like.max_by_key(|(_, (d, _))| d.name.len()).map(|(i, _)| i)
+            let like = || all.iter().enumerate().filter(|(_, (d, _))| d.connected && l.name.starts_with(&d.name));
+            let longest = like().map(|(_, (d, _))| d.name.len()).max()?;
+            let mut best = like().filter(|(_, (d, _))| d.name.len() == longest);
+            let (i, (d, _)) = best.next()?;
+            (best.next().is_none() && d.battery.is_none()).then_some(i)
         });
-        if let Some(i) = at {
+        if let Some(i) = at.filter(|&i| all[i].0.connected) {
             all[i].0.battery = Some(l.percent);
         }
     }
@@ -149,6 +171,34 @@ mod tests {
         assert_eq!(v, [("Buds".into(), true, None), ("Pen".into(), true, None)]);
         let two = found(vec![paired("Pad", 1, false, true), paired("Pad", 2, false, true)], &[level("Pad", 2, 40), level("Pad", 1, 90)]);
         assert_eq!(two, [("Pad".into(), true, Some(90)), ("Pad".into(), true, Some(40))], "two of the same model");
+    }
+    #[test]
+    fn two_devices_with_the_same_name_keep_their_own_pairings() {
+        let all = [paired("Pad", 1, false, true), paired("Pad", 2, false, true), paired("Pad", 1, true, true), paired("Pad", 2, true, true)];
+        let levels = [level("Pad", 2, 40), level("Pad", 1, 90)];
+        for order in [[0, 1, 3, 2], [0, 3, 1, 2], [3, 0, 2, 1], [2, 3, 1, 0]] {
+            let mut got: Vec<_> = devices(order.map(|i| all[i].clone()).to_vec(), &levels, &[]).into_iter().map(|d| (d.container, d.battery)).collect();
+            got.sort_by_key(|d| d.0);
+            assert_eq!(got, [(1, Some(90)), (2, Some(40))], "order {order:?}");
+        }
+    }
+    #[test]
+    fn an_offline_devices_battery_does_not_belong_to_its_connected_twin() {
+        let all = vec![paired("Pad", 1, false, false), paired("Pad", 2, false, true)];
+        let got = devices(all, &[level("Pad", 1, 17)], &[]);
+        assert_eq!(got.iter().map(|d| (d.container, d.battery)).collect::<Vec<_>>(), [(2, None), (1, None)]);
+    }
+    #[test]
+    fn an_unnamed_identity_does_not_choose_between_identical_devices() {
+        let all = vec![paired("Pad", 1, false, true), paired("Pad", 2, false, true)];
+        let got = devices(all, &[level("Pad", 0, 40), level("Pad", 1, 90)], &[]);
+        assert_eq!(got.iter().map(|d| (d.container, d.battery)).collect::<Vec<_>>(), [(1, Some(90)), (2, None)]);
+        let all = vec![paired("Pad", 1, false, true), paired("Pad", 2, false, true), paired("Pad", 3, true, true)];
+        assert_eq!(devices(all, &[], &[]).len(), 3, "either could be the other half of the third");
+        // A device that was paired once more leaves its old entry behind.
+        let all = vec![paired("Pad", 1, false, false), paired("Pad", 2, false, true)];
+        let got = devices(all, &[level("Pad", 0, 40)], &[]);
+        assert_eq!(got.iter().map(|d| (d.container, d.battery)).collect::<Vec<_>>(), [(2, Some(40)), (1, None)]);
     }
     #[test]
     fn a_battery_finds_its_device() {
